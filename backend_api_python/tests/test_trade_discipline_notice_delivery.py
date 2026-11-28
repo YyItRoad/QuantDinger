@@ -2,13 +2,14 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
 from app.trade_discipline import notifications
-from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices, _delivery_result, _display_number
+from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices, _delivery_result, _display_number, _display_event_time
 from app.services.signal_notifier import SignalNotifier
 from app.services.notifications.email_templates import _catalog, strategy_messages
 from tests.test_trade_discipline_origin import source_db
@@ -68,19 +69,43 @@ def test_display_numbers_preserve_significant_digits_without_zero_padding(value,
     assert _display_number(value) == expected
 
 
+@pytest.mark.parametrize("value,expected", [
+    ("2026-11-28T16:05:06Z", "2026-11-29 00:05:06"),
+    ("2026-11-28T16:05:06.123456+00:00", "2026-11-29 00:05:06"),
+    ("2026-11-29T00:05:06.123456+08:00", "2026-11-29 00:05:06"),
+    ("2026-11-28T11:05:06-05:00", "2026-11-29 00:05:06"),
+    ("2026-11-28 16:05:06.123456", "2026-11-29 00:05:06"),
+    (datetime(2026, 11, 28, 16, 5, 6, tzinfo=timezone.utc), "2026-11-29 00:05:06"),
+    (datetime(2026, 11, 28, 16, 5, 6), "2026-11-29 00:05:06"),
+    (datetime(2026, 11, 28, 16, 5, 6, tzinfo=timezone.utc).timestamp(), "2026-11-29 00:05:06"),
+    (datetime(2026, 11, 28, 16, 5, 6, tzinfo=timezone.utc).timestamp() * 1000, "2026-11-29 00:05:06"),
+    ("invalid-time", "invalid-time"),
+])
+def test_event_time_is_fixed_utc8_seconds_independent_of_machine_timezone(monkeypatch, value, expected):
+    # 原数据库会话固定 UTC；容器 TZ 不能令无时区数据库时间多加或少加八小时。
+    monkeypatch.delenv("DB_NAIVE_TIMESTAMP_TZ", raising=False)
+    for machine_tz in ("UTC", "Asia/Shanghai", "America/New_York"):
+        monkeypatch.setenv("TZ", machine_tz)
+        assert _display_event_time(value) == expected
+
+
 def test_saved_chinese_preference_localizes_actual_body_without_changing_fill_evidence(notice_db):
+    occurred = "2026-11-28T16:05:06.123456+00:00"
     notice_id = record_notice(user_id=1, event_key="chinese-close", kind="exit_filled", symbol="TRX/USDC",
                              credential_id=901, request_id=701, quantity="82.000000000000000000",
                              filled=Decimal("82.000000000000000000"), price=Decimal("0.300000000000000000"),
-                             side="short", reason="no_plan", exchange_status="FILLED", recovered=True)
+                             side="short", reason="no_plan", exchange_status="FILLED", recovered=True,
+                             occurred_at=occurred)
     _, raw = read_notice(notice_db, notice_id)
     assert "纪律退出已全部成交" in raw["title"]
     for detail in ("品种: TRX/USDC", "方向: 空头", "处理数量: 82", "已成交数量: 82", "成交均价: 0.3",
-                   "交易所状态: 已成交", "原因: 下单时没有匹配的有效计划", "记录类型: 恢复补记"):
+                   "交易所状态: 已成交", "原因: 下单时没有匹配的有效计划", "记录类型: 恢复补记",
+                   "请求号: 701", "事件时间: 2026-11-29 00:05:06"):
         assert detail in raw["message"]
     assert "0.300000" not in raw["display"]["plain"] and "82.000000" not in raw["display"]["plain"]
     assert raw["filled"] == "82.000000000000000000" and raw["price"] == "0.300000000000000000"
     assert raw["exchange_status"] == "FILLED" and raw["side"] == "short" and raw["reason"] == "no_plan"
+    assert raw["occurred_at"] == occurred and raw["request_id"] == 701
     assert raw["_discipline_notice"]["language"] == "zh-CN"
 
 
