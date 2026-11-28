@@ -1,9 +1,10 @@
 """纪律通知的站内事实与有限投递任务，复用现有表、个人设置和发送器。"""
 
 import json
+import re
 import time
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from app.services.notifications.email_templates import render_detail_email, strategy_messages
 from app.services.portfolio_monitor_notifications import resolve_notification_delivery
@@ -16,8 +17,49 @@ logger = get_logger(__name__)
 _META = "_discipline_notice"
 
 
+def _delivery_result(result):
+    """只保存固定分类与安全状态码，提供方原文可能包含密钥或私人信息，必须丢弃。"""
+    ok = bool(result.get("ok")) and not result.get("skipped")
+    skipped = bool(result.get("skipped"))
+    saved = {"ok": ok, "skipped": skipped,
+             "diagnostic": "channel_disabled" if skipped else "accepted" if ok else "delivery_failed_or_unknown"}
+    if ok or skipped:
+        return saved
+    if result.get("diagnostic") == "target_not_configured":
+        return dict(saved, diagnostic="target_not_configured")
+    error = str(result.get("error") or "")
+    code = re.match(r"^(http_[1-5]\d{2}|vendor_-?\d{1,12})(?=:|$)", error)
+    if code:
+        lower = error.casefold()
+        # 提供方描述只用于归类，不写入数据库或日志；未知业务码也只保留数字。
+        reason = "keyword_rejected" if "keyword" in lower or "关键词" in lower else (
+            "signature_rejected" if "signature" in lower or "签名" in lower else "provider_rejected")
+        return dict(saved, diagnostic=reason, provider_code=code.group(1))
+    for prefix, reason in (("timeout", "timeout"), ("connection_error", "connection_failed"),
+                           ("missing_", "provider_configuration_missing"),
+                           ("webhook_private_address_blocked", "target_security_rejected"),
+                           ("webhook_host_unresolvable", "target_dns_failed")):
+        if error.startswith(prefix):
+            return dict(saved, diagnostic=reason)
+    return saved
+
+
 def _payload(row):
     return json.loads(row["payload_json"]) if isinstance(row["payload_json"], str) else row["payload_json"]
+
+
+def _display_number(value):
+    """只整理通知显示：保留十进制有效位，去掉尾零，避免转 float 后丢失小额成交。"""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if not number.is_finite():
+        return str(value)
+    if number == 0:
+        return "0"
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _update(cur, user_id, notice_id, payload):
@@ -38,7 +80,8 @@ def record_notice(*, user_id, event_key, kind, symbol="", strategy_id=None, **fa
         channels = list(dict.fromkeys(["browser", *(ch.strip().lower() for ch in selected
             if isinstance(ch, str) and ch.strip().lower() in VALID_NOTIFICATION_CHANNELS)]))
         cfg = resolve_notification_delivery(user_id, {"channels": channels})
-        messages = strategy_messages(cfg.get("language"))["discipline"]
+        localized = strategy_messages(cfg.get("language"))
+        messages = localized["discipline"]
         title = messages["events"][kind]
         fields = dict(symbol=symbol, strategy_id=strategy_id, **facts)
         if facts.get("credential_id"):
@@ -59,6 +102,16 @@ def record_notice(*, user_id, event_key, kind, symbol="", strategy_id=None, **fa
             fields["side"] = messages["sides"][fields["side"]]
         if fields.get("reason") in messages["reasons"]:
             fields["reason"] = messages["reasons"][fields["reason"]]
+        # 仅展示字典格式化，原 payload 中的数量、均价及交易所原始状态继续完整保留。
+        for key in ("quantity", "filled", "price"):
+            if fields.get(key) is not None:
+                fields[key] = _display_number(fields[key])
+        # 复用现有订单状态的本地化文案；过期类沿用原系统“已取消”的终态分类。
+        status_key = {"FILLED": "filled", "PARTIALLY_FILLED": "partial", "NEW": "accepted",
+                      "CANCELED": "cancelled", "EXPIRED": "cancelled", "EXPIRED_IN_MATCH": "cancelled",
+                      "REJECTED": "failed"}.get(fields.get("exchange_status"))
+        if status_key:
+            fields["exchange_status"] = localized["rebalance"]["statuses"][status_key]
         rows = [(label, fields[key]) for key, label in messages["fields"].items()
                 if fields.get(key) is not None and str(fields[key]) != ""]
         message = "\n".join(f"{label}: {value}" for label, value in rows)
@@ -158,21 +211,16 @@ def deliver_notice(user_id, notice_id):
                 *(ch for ch, result in results.items() if result.get("ok") and not result.get("skipped"))]))
             meta["skipped"] = list(dict.fromkeys([*meta.get("skipped", []),
                 *(ch for ch, result in results.items() if result.get("skipped"))]))
-            meta["results"] = {**meta.get("results", {}),
-                **{ch: {"ok": bool(result.get("ok")) and not result.get("skipped"),
-                        "skipped": bool(result.get("skipped")),
-                        "diagnostic": "channel_disabled" if result.get("skipped") else
-                        "accepted" if result.get("ok") else
-                        "target_not_configured" if result.get("diagnostic") == "target_not_configured" else
-                        "delivery_failed_or_unknown"}
-                   for ch, result in results.items()}}
+            meta["results"] = {**meta.get("results", {}), **{ch: _delivery_result(result) for ch, result in results.items()}}
             meta["next_at"] = int(time.time()) + 60
             _update(cur, user_id, notice_id, payload)
             db.commit()
             pending = [ch for ch in meta["channels"] if ch not in meta["delivered"] + meta.get("skipped", [])]
             status = ("skipped" if meta.get("skipped") else "delivered") if not pending else "failed" if meta["attempts"] >= 3 else "pending"
-            logger.info("trade_discipline notice_delivery user_id=%s notice_id=%s status=%s failed_channels=%s",
-                        user_id, notice_id, status, pending)
+            logger.info("trade_discipline notice_delivery user_id=%s notice_id=%s status=%s failed_channels=%s errors=%s",
+                        user_id, notice_id, status, pending,
+                        {ch: meta["results"].get(ch, {}).get("provider_code") or
+                         meta["results"].get(ch, {}).get("diagnostic") for ch in pending})
             return {"status": status, "notice_id": notice_id}
         finally:
             cur.close()

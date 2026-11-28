@@ -3,12 +3,14 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from app.trade_discipline import notifications
-from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices
+from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices, _delivery_result, _display_number
 from app.services.signal_notifier import SignalNotifier
+from app.services.notifications.email_templates import _catalog, strategy_messages
 from tests.test_trade_discipline_origin import source_db
 from tests.test_trade_plan_app import full_app
 
@@ -29,11 +31,67 @@ def create_notice(uid=1, key="fixture-close"):
                          credential_id=901, request_id=701, filled=Decimal("82"), price=Decimal("0.30"))
 
 
+@pytest.mark.parametrize("error,reason,code", [
+    ("vendor_310000:安全设置：关键词不匹配 private-response-token", "keyword_rejected", "vendor_310000"),
+    ("vendor_19021:signature invalid private-response-token", "signature_rejected", "vendor_19021"),
+    ("http_401:private-response-token", "provider_rejected", "http_401"),
+    ("http_503:private-response-token", "provider_rejected", "http_503"),
+    ("connection_error:https://private-response-token", "connection_failed", None),
+    ("timeout", "timeout", None),
+    ("missing_SMTP_HOST", "provider_configuration_missing", None),
+    ("webhook_private_address_blocked", "target_security_rejected", None),
+    ("webhook_host_unresolvable", "target_dns_failed", None),
+    ("vendor_private-response-token:unknown", "delivery_failed_or_unknown", None),
+    ("http_401-private-response-token", "delivery_failed_or_unknown", None),
+])
+def test_provider_failure_is_actionable_without_persisting_private_response(error, reason, code):
+    saved = _delivery_result({"ok": False, "error": error})
+    assert saved["diagnostic"] == reason and saved.get("provider_code") == code
+    assert "private-response-token" not in json.dumps(saved)
+
+
 def read_notice(db, notice_id):
     with db.cursor() as cur:
         cur.execute("SELECT user_id,payload_json FROM qd_strategy_notifications WHERE id=%s", (notice_id,))
         uid, raw = cur.fetchone()
     return uid, json.loads(raw)
+
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("82.000000000000000000"), "82"), ("100.00000000", "100"),
+    (Decimal("0.300000000000000000"), "0.3"), ("0.000000010000000000", "0.00000001"),
+    ("0.123456789123456789", "0.123456789123456789"), ("1E-18", "0.000000000000000001"),
+    ("10000000000000000000.000000001", "10000000000000000000.000000001"),
+    ("-0.00000000", "0"), ("unavailable", "unavailable"),
+])
+def test_display_numbers_preserve_significant_digits_without_zero_padding(value, expected):
+    assert _display_number(value) == expected
+
+
+def test_saved_chinese_preference_localizes_actual_body_without_changing_fill_evidence(notice_db):
+    notice_id = record_notice(user_id=1, event_key="chinese-close", kind="exit_filled", symbol="TRX/USDC",
+                             credential_id=901, request_id=701, quantity="82.000000000000000000",
+                             filled=Decimal("82.000000000000000000"), price=Decimal("0.300000000000000000"),
+                             side="short", reason="no_plan", exchange_status="FILLED", recovered=True)
+    _, raw = read_notice(notice_db, notice_id)
+    assert "纪律退出已全部成交" in raw["title"]
+    for detail in ("品种: TRX/USDC", "方向: 空头", "处理数量: 82", "已成交数量: 82", "成交均价: 0.3",
+                   "交易所状态: 已成交", "原因: 下单时没有匹配的有效计划", "记录类型: 恢复补记"):
+        assert detail in raw["message"]
+    assert "0.300000" not in raw["display"]["plain"] and "82.000000" not in raw["display"]["plain"]
+    assert raw["filled"] == "82.000000000000000000" and raw["price"] == "0.300000000000000000"
+    assert raw["exchange_status"] == "FILLED" and raw["side"] == "short" and raw["reason"] == "no_plan"
+    assert raw["_discipline_notice"]["language"] == "zh-CN"
+
+
+def test_other_users_explicit_notification_language_remains_effective(notice_db):
+    with notice_db.cursor() as cur:
+        cur.execute("UPDATE qd_users SET notification_settings=%s WHERE id=2",
+                    (json.dumps({"language": "en-US", "default_channels": ["browser"]}),))
+    notice_id = create_notice(uid=2)
+    _, raw = read_notice(notice_db, notice_id)
+    assert "Discipline exit filled" in raw["title"] and "Filled quantity: 82" in raw["message"]
+    assert raw["_discipline_notice"]["language"] == "en-US"
 
 
 def make_due(db, notice_id):
@@ -48,12 +106,62 @@ def test_concurrent_business_event_creates_one_record_without_secrets(notice_db)
     assert ids[0] == ids[1] and ids[0]
     uid, raw = read_notice(notice_db, ids[0])
     assert uid == 1 and raw["filled"] == "82"
-    assert raw["title"] == "纪律退出已全部成交"
+    assert raw["title"] == strategy_messages("zh-CN")["discipline"]["events"]["exit_filled"]
     assert "fixture-secret" not in json.dumps(raw)
     assert "example.invalid" not in json.dumps(raw)
     with notice_db.cursor() as cur:
         cur.execute("SELECT count(*) FROM qd_strategy_notifications")
         assert cur.fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("locale", list(_catalog("strategy_stop_messages.json")))
+def test_discipline_events_use_existing_dynamic_brand_in_every_locale(monkeypatch, locale):
+    monkeypatch.setenv("BRAND_APP_NAME", "Fixture Brand")
+    events = strategy_messages(locale)["discipline"]["events"]
+    assert events and all(title.startswith("Fixture Brand | ") for title in events.values())
+    monkeypatch.setenv("BRAND_APP_NAME", "Another Brand")
+    assert all(title.startswith("Another Brand | ")
+               for title in strategy_messages(locale)["discipline"]["events"].values())
+
+
+@pytest.mark.parametrize("legacy_unbranded", [False, True])
+def test_dingtalk_keyword_gate_uses_existing_brand_and_records_vendor_rejection(notice_db, monkeypatch, legacy_unbranded):
+    from app.services import signal_notifier
+
+    monkeypatch.setenv("BRAND_APP_NAME", "Fixture Brand")
+    with notice_db.cursor() as cur:
+        cur.execute("UPDATE qd_users SET notification_settings=%s WHERE id=1", (json.dumps({
+            "language": "zh-CN", "default_channels": ["webhook"],
+            "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=fixture-only",
+        }),))
+    monkeypatch.setattr(signal_notifier, "_validate_outbound_http_url", lambda url: (url, ""))
+    sent = []
+
+    def post(url, *, json, **kwargs):
+        text = json["text"]["content"]
+        sent.append(text)
+        return SimpleNamespace(status_code=200, text=(
+            '{"errcode":0}' if "Fixture Brand" in text else
+            '{"errcode":310000,"errmsg":"安全设置：关键词不匹配 private-response-token"}'))
+
+    monkeypatch.setattr(signal_notifier.requests, "post", post)
+    notice_id = create_notice()
+    if legacy_unbranded:
+        _, payload = read_notice(notice_db, notice_id)
+        payload["display"]["plain"] = payload["display"]["plain"].replace("Fixture Brand | ", "", 1)
+        with notice_db.cursor() as cur:
+            cur.execute("UPDATE qd_strategy_notifications SET payload_json=%s WHERE id=%s",
+                        (json.dumps(payload), notice_id))
+    result = deliver_notice(1, notice_id)
+    _, saved = read_notice(notice_db, notice_id)
+    assert len(sent) == 1 and "TRX/USDC" in sent[0]
+    assert result["status"] == ("pending" if legacy_unbranded else "delivered")
+    details = saved["_discipline_notice"]["results"]["webhook"]
+    if legacy_unbranded:
+        assert details["diagnostic"] == "keyword_rejected" and details["provider_code"] == "vendor_310000"
+    else:
+        assert details["ok"] is True and saved["_discipline_notice"]["delivered"] == ["webhook"]
+    assert "private-response-token" not in json.dumps(saved)
 
 
 def test_wrong_user_cannot_deliver_another_users_notice(notice_db, monkeypatch):
