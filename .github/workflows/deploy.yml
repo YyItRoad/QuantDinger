@@ -1,28 +1,35 @@
-name: Preload time format candidate without activation
+name: Read-only UTC8 notification runtime verification
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  preload:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
     steps:
-      - name: Cache only the reviewed candidate image
+      - name: Read event time display and retained request label
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 22m
+          command_timeout: 3m
           script: |
             set -euo pipefail
-            for attempt in $(seq 1 18); do
-              if docker manifest inspect ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1 >/dev/null 2>&1; then break; fi
-              if [ "$attempt" -eq 18 ]; then echo "Candidate image unavailable"; exit 1; fi
-              sleep 10
-            done
-            docker image pull ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1
-            docker image inspect ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1 >/dev/null
-            echo "Candidate cached without activating services."
+            cd /opt/quantdinger
+            docker compose -f docker-compose.ghcr.yml exec -T backend python - <<'PYREMOTE'
+            import json,os
+            from dotenv import load_dotenv
+            load_dotenv(os.getenv("QUANTDINGER_ENV_FILE") or "/app/.env",override=False)
+            from app.trade_discipline.notice_delivery import _display_event_time,_display_number
+            from app.services.portfolio_monitor_notifications import resolve_notification_delivery
+            from app.services.notifications.email_templates import strategy_messages,_brand_name
+            cfg=resolve_notification_delivery(1,{"channels":["browser"]})
+            texts=strategy_messages(cfg.get("language"))["discipline"]
+            flags={"utc8_cross_date":_display_event_time("2026-11-28T16:05:06.123456Z")=="2026-11-29 00:05:06","offset_not_added_twice":_display_event_time("2026-11-29T00:05:06+08:00")=="2026-11-29 00:05:06","database_utc_display":_display_event_time("2026-11-28 16:05:06")=="2026-11-29 00:05:06","request_label_retained":texts["fields"]["request_id"]=="请求号","language_chinese":cfg.get("language")=="zh-CN","brand_preserved":texts["events"]["exit_filled"].startswith(_brand_name()+" | "),"numbers_trimmed":_display_number("82.000000000000000000")=="82" and _display_number("0.300000000000000000")=="0.3"}
+            print("TIME_DISPLAY_RUNTIME_CHECK",json.dumps(flags,sort_keys=True))
+            if not all(flags.values()): raise SystemExit("Runtime presentation verification failed")
+            PYREMOTE
+            docker compose -f docker-compose.ghcr.yml ps --all --format json backend trading-worker scheduler-worker celery-worker celery-backtest-worker celery-beat | python3 -c 'import sys,json; s=sys.stdin.read(); rows=json.loads(s) if s.lstrip().startswith("[") else [json.loads(x) for x in s.splitlines() if x.strip()]; expected={"backend","trading-worker","scheduler-worker","celery-worker","celery-backtest-worker","celery-beat"}; flags={"expected_services_present":{r.get("Service") for r in rows}==expected,"all_running":bool(rows) and all(r.get("State")=="running" for r in rows),"all_healthy":bool(rows) and all(r.get("Health")=="healthy" for r in rows),"candidate_image_active":bool(rows) and all(str(r.get("Image","")).endswith(":manual-7d2ddb1") for r in rows)}; print("SERVICE_HEALTH_CHECK",json.dumps(flags,sort_keys=True)); sys.exit(0 if all(flags.values()) else 1)'
