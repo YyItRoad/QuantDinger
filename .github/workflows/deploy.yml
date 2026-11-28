@@ -44,3 +44,4 @@ jobs:
                 db.rollback()
                 cur.close()
             PYREMOTE
+            docker compose -f docker-compose.ghcr.yml ps --all --format json backend trading-worker scheduler-worker celery-worker celery-backtest-worker celery-beat | python3 -c 'import sys,json; s=sys.stdin.read(); rows=json.loads(s) if s.lstrip().startswith("[") else [json.loads(x) for x in s.splitlines() if x.strip()]; expected={"backend","trading-worker","scheduler-worker","celery-worker","celery-backtest-worker","celery-beat"}; flags={"expected_services_present":{r.get("Service") for r in rows}==expected,"all_running":bool(rows) and all(r.get("State")=="running" for r in rows),"all_healthy":bool(rows) and all(r.get("Health")=="healthy" for r in rows),"candidate_image_active":bool(rows) and all(str(r.get("Image","")).endswith(":manual-d769677") for r in rows)}; print("SERVICE_HEALTH_CHECK",json.dumps(flags,sort_keys=True)); sys.exit(0 if all(flags.values()) else 1)'
