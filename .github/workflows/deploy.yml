@@ -1,21 +1,21 @@
-name: Set requested notification locale and preload candidate
+name: Verify Chinese notification formatting without sending
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  prepare:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
     steps:
-      - name: Set one existing notification locale and cache image without activation
+      - name: Read running locale and formatting checks as booleans
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 22m
+          command_timeout: 3m
           script: |
             set -euo pipefail
             cd /opt/quantdinger
@@ -23,29 +23,24 @@ jobs:
             import json,os
             from dotenv import load_dotenv
             load_dotenv(os.getenv("QUANTDINGER_ENV_FILE") or "/app/.env",override=False)
+            from app.trade_discipline.notice_delivery import _display_number
+            from app.services.user_preferences import get_notification_settings
+            from app.services.portfolio_monitor_notifications import resolve_notification_delivery
+            from app.services.notifications.email_templates import strategy_messages,_brand_name
             from app.utils.db import get_db_connection
+            settings=get_notification_settings(1) or {}
+            cfg=resolve_notification_delivery(1,{"channels":["browser"]})
+            texts=strategy_messages(cfg.get("language"))
+            title=texts["discipline"]["events"]["exit_filled"]
+            flags={"saved_language_chinese":settings.get("language")=="zh-CN","resolved_language_chinese":cfg.get("language")=="zh-CN","title_chinese":"纪律退出已全部成交" in title,"brand_preserved":title.startswith(_brand_name()+" | "),"quantity_no_padding":_display_number("82.000000000000000000")=="82","price_no_padding":_display_number("0.300000000000000000")=="0.3","tiny_price_preserved":_display_number("1E-18")=="0.000000000000000001","status_chinese":texts["rebalance"]["statuses"]["filled"]=="已成交"}
+            print("CHINESE_NOTICE_RUNTIME_CHECK",json.dumps(flags,sort_keys=True))
+            if not all(flags.values()): raise SystemExit("Runtime presentation verification failed")
             with get_db_connection() as db:
                 cur=db.cursor()
-                cur.execute("SELECT notification_settings FROM qd_users WHERE id=%s FOR UPDATE",(1,))
-                row=cur.fetchone()
-                if not row: raise SystemExit("Configured user unavailable")
-                before=json.loads(row["notification_settings"] or "{}")
-                after=dict(before,language="zh-CN")
-                cur.execute("UPDATE qd_users SET notification_settings=%s WHERE id=%s",(json.dumps(after,ensure_ascii=False),1))
-                assert cur.rowcount==1
-                cur.execute("SELECT notification_settings FROM qd_users WHERE id=%s",(1,))
-                stored=json.loads(cur.fetchone()["notification_settings"])
-                preserved={k:v for k,v in stored.items() if k!="language"}=={k:v for k,v in before.items() if k!="language"}
-                assert stored["language"]=="zh-CN" and preserved
-                db.commit()
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute("""SELECT EXISTS(SELECT 1 FROM qd_strategy_notifications WHERE user_id=1
+                    AND NULLIF(payload_json,'')::jsonb->'_discipline_notice'->'delivered' @> '["webhook"]'::jsonb) AS accepted""")
+                print("EXISTING_NOTICE_DELIVERY_CHECK",json.dumps({"webhook_accepted":bool(cur.fetchone()["accepted"])}))
+                db.rollback()
                 cur.close()
-            print("NOTIFICATION_LOCALE_CHECK",json.dumps({"chinese":True,"other_settings_preserved":preserved}))
             PYREMOTE
-            for attempt in $(seq 1 12); do
-              if docker manifest inspect ghcr.io/yyitroad/quantdinger-backend:manual-d769677 >/dev/null 2>&1; then break; fi
-              if [ "$attempt" -eq 12 ]; then echo "Candidate image unavailable"; exit 1; fi
-              sleep 10
-            done
-            docker image pull ghcr.io/yyitroad/quantdinger-backend:manual-d769677
-            docker image inspect ghcr.io/yyitroad/quantdinger-backend:manual-d769677 >/dev/null
-            echo "Candidate image cached; running services unchanged."
