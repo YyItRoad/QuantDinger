@@ -1,47 +1,28 @@
-name: Verify Chinese notification formatting without sending
+name: Preload time format candidate without activation
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  verify:
+  preload:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
-      - name: Read running locale and formatting checks as booleans
+      - name: Cache only the reviewed candidate image
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 3m
+          command_timeout: 22m
           script: |
             set -euo pipefail
-            cd /opt/quantdinger
-            docker compose -f docker-compose.ghcr.yml exec -T backend python - <<'PYREMOTE'
-            import json,os
-            from dotenv import load_dotenv
-            load_dotenv(os.getenv("QUANTDINGER_ENV_FILE") or "/app/.env",override=False)
-            from app.trade_discipline.notice_delivery import _display_number
-            from app.services.user_preferences import get_notification_settings
-            from app.services.portfolio_monitor_notifications import resolve_notification_delivery
-            from app.services.notifications.email_templates import strategy_messages,_brand_name
-            from app.utils.db import get_db_connection
-            settings=get_notification_settings(1) or {}
-            cfg=resolve_notification_delivery(1,{"channels":["browser"]})
-            texts=strategy_messages(cfg.get("language"))
-            title=texts["discipline"]["events"]["exit_filled"]
-            flags={"saved_language_chinese":settings.get("language")=="zh-CN","resolved_language_chinese":cfg.get("language")=="zh-CN","title_chinese":"纪律退出已全部成交" in title,"brand_preserved":title.startswith(_brand_name()+" | "),"quantity_no_padding":_display_number("82.000000000000000000")=="82","price_no_padding":_display_number("0.300000000000000000")=="0.3","tiny_price_preserved":_display_number("1E-18")=="0.000000000000000001","status_chinese":texts["rebalance"]["statuses"]["filled"]=="已成交"}
-            print("CHINESE_NOTICE_RUNTIME_CHECK",json.dumps(flags,sort_keys=True))
-            if not all(flags.values()): raise SystemExit("Runtime presentation verification failed")
-            with get_db_connection() as db:
-                cur=db.cursor()
-                cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute("""SELECT EXISTS(SELECT 1 FROM qd_strategy_notifications WHERE user_id=1
-                    AND NULLIF(payload_json,'')::jsonb->'_discipline_notice'->'delivered' @> '["webhook"]'::jsonb) AS accepted""")
-                print("EXISTING_NOTICE_DELIVERY_CHECK",json.dumps({"webhook_accepted":bool(cur.fetchone()["accepted"])}))
-                db.rollback()
-                cur.close()
-            PYREMOTE
-            docker compose -f docker-compose.ghcr.yml ps --all --format json backend trading-worker scheduler-worker celery-worker celery-backtest-worker celery-beat | python3 -c 'import sys,json; s=sys.stdin.read(); rows=json.loads(s) if s.lstrip().startswith("[") else [json.loads(x) for x in s.splitlines() if x.strip()]; expected={"backend","trading-worker","scheduler-worker","celery-worker","celery-backtest-worker","celery-beat"}; flags={"expected_services_present":{r.get("Service") for r in rows}==expected,"all_running":bool(rows) and all(r.get("State")=="running" for r in rows),"all_healthy":bool(rows) and all(r.get("Health")=="healthy" for r in rows),"candidate_image_active":bool(rows) and all(str(r.get("Image","")).endswith(":manual-d769677") for r in rows)}; print("SERVICE_HEALTH_CHECK",json.dumps(flags,sort_keys=True)); sys.exit(0 if all(flags.values()) else 1)'
+            for attempt in $(seq 1 18); do
+              if docker manifest inspect ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1 >/dev/null 2>&1; then break; fi
+              if [ "$attempt" -eq 18 ]; then echo "Candidate image unavailable"; exit 1; fi
+              sleep 10
+            done
+            docker image pull ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1
+            docker image inspect ghcr.io/yyitroad/quantdinger-backend:manual-7d2ddb1 >/dev/null
+            echo "Candidate cached without activating services."
