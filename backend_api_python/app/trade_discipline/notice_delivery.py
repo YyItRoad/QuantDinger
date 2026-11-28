@@ -4,7 +4,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from app.services.notifications.email_templates import render_detail_email, strategy_messages
 from app.services.portfolio_monitor_notifications import resolve_notification_delivery
@@ -48,6 +48,20 @@ def _payload(row):
     return json.loads(row["payload_json"]) if isinstance(row["payload_json"], str) else row["payload_json"]
 
 
+def _display_number(value):
+    """只整理通知显示：保留十进制有效位，去掉尾零，避免转 float 后丢失小额成交。"""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if not number.is_finite():
+        return str(value)
+    if number == 0:
+        return "0"
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def _update(cur, user_id, notice_id, payload):
     cur.execute("UPDATE qd_strategy_notifications SET payload_json=%s WHERE id=%s AND user_id=%s",
                 (json.dumps(payload, ensure_ascii=False, default=str), notice_id, user_id))
@@ -66,7 +80,8 @@ def record_notice(*, user_id, event_key, kind, symbol="", strategy_id=None, **fa
         channels = list(dict.fromkeys(["browser", *(ch.strip().lower() for ch in selected
             if isinstance(ch, str) and ch.strip().lower() in VALID_NOTIFICATION_CHANNELS)]))
         cfg = resolve_notification_delivery(user_id, {"channels": channels})
-        messages = strategy_messages(cfg.get("language"))["discipline"]
+        localized = strategy_messages(cfg.get("language"))
+        messages = localized["discipline"]
         title = messages["events"][kind]
         fields = dict(symbol=symbol, strategy_id=strategy_id, **facts)
         if facts.get("credential_id"):
@@ -87,6 +102,16 @@ def record_notice(*, user_id, event_key, kind, symbol="", strategy_id=None, **fa
             fields["side"] = messages["sides"][fields["side"]]
         if fields.get("reason") in messages["reasons"]:
             fields["reason"] = messages["reasons"][fields["reason"]]
+        # 仅展示字典格式化，原 payload 中的数量、均价及交易所原始状态继续完整保留。
+        for key in ("quantity", "filled", "price"):
+            if fields.get(key) is not None:
+                fields[key] = _display_number(fields[key])
+        # 复用现有订单状态的本地化文案；过期类沿用原系统“已取消”的终态分类。
+        status_key = {"FILLED": "filled", "PARTIALLY_FILLED": "partial", "NEW": "accepted",
+                      "CANCELED": "cancelled", "EXPIRED": "cancelled", "EXPIRED_IN_MATCH": "cancelled",
+                      "REJECTED": "failed"}.get(fields.get("exchange_status"))
+        if status_key:
+            fields["exchange_status"] = localized["rebalance"]["statuses"][status_key]
         rows = [(label, fields[key]) for key, label in messages["fields"].items()
                 if fields.get(key) is not None and str(fields[key]) != ""]
         message = "\n".join(f"{label}: {value}" for label, value in rows)

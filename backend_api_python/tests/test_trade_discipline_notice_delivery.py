@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.trade_discipline import notifications
-from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices, _delivery_result
+from app.trade_discipline.notice_delivery import record_notice, deliver_notice, publish_pending_notices, _delivery_result, _display_number
 from app.services.signal_notifier import SignalNotifier
 from app.services.notifications.email_templates import _catalog, strategy_messages
 from tests.test_trade_discipline_origin import source_db
@@ -55,6 +55,43 @@ def read_notice(db, notice_id):
         cur.execute("SELECT user_id,payload_json FROM qd_strategy_notifications WHERE id=%s", (notice_id,))
         uid, raw = cur.fetchone()
     return uid, json.loads(raw)
+
+
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("82.000000000000000000"), "82"), ("100.00000000", "100"),
+    (Decimal("0.300000000000000000"), "0.3"), ("0.000000010000000000", "0.00000001"),
+    ("0.123456789123456789", "0.123456789123456789"), ("1E-18", "0.000000000000000001"),
+    ("10000000000000000000.000000001", "10000000000000000000.000000001"),
+    ("-0.00000000", "0"), ("unavailable", "unavailable"),
+])
+def test_display_numbers_preserve_significant_digits_without_zero_padding(value, expected):
+    assert _display_number(value) == expected
+
+
+def test_saved_chinese_preference_localizes_actual_body_without_changing_fill_evidence(notice_db):
+    notice_id = record_notice(user_id=1, event_key="chinese-close", kind="exit_filled", symbol="TRX/USDC",
+                             credential_id=901, request_id=701, quantity="82.000000000000000000",
+                             filled=Decimal("82.000000000000000000"), price=Decimal("0.300000000000000000"),
+                             side="short", reason="no_plan", exchange_status="FILLED", recovered=True)
+    _, raw = read_notice(notice_db, notice_id)
+    assert "纪律退出已全部成交" in raw["title"]
+    for detail in ("品种: TRX/USDC", "方向: 空头", "处理数量: 82", "已成交数量: 82", "成交均价: 0.3",
+                   "交易所状态: 已成交", "原因: 下单时没有匹配的有效计划", "记录类型: 恢复补记"):
+        assert detail in raw["message"]
+    assert "0.300000" not in raw["display"]["plain"] and "82.000000" not in raw["display"]["plain"]
+    assert raw["filled"] == "82.000000000000000000" and raw["price"] == "0.300000000000000000"
+    assert raw["exchange_status"] == "FILLED" and raw["side"] == "short" and raw["reason"] == "no_plan"
+    assert raw["_discipline_notice"]["language"] == "zh-CN"
+
+
+def test_other_users_explicit_notification_language_remains_effective(notice_db):
+    with notice_db.cursor() as cur:
+        cur.execute("UPDATE qd_users SET notification_settings=%s WHERE id=2",
+                    (json.dumps({"language": "en-US", "default_channels": ["browser"]}),))
+    notice_id = create_notice(uid=2)
+    _, raw = read_notice(notice_db, notice_id)
+    assert "Discipline exit filled" in raw["title"] and "Filled quantity: 82" in raw["message"]
+    assert raw["_discipline_notice"]["language"] == "en-US"
 
 
 def make_due(db, notice_id):
