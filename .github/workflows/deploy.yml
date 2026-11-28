@@ -1,23 +1,51 @@
-name: Preload candidate image without activation
+name: Set requested notification locale and preload candidate
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  preload:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Cache immutable candidate image without starting services
+      - name: Set one existing notification locale and cache image without activation
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 20m
+          command_timeout: 22m
           script: |
             set -euo pipefail
-            docker image pull ghcr.io/yyitroad/quantdinger-backend:manual-83d5a00
-            docker image inspect ghcr.io/yyitroad/quantdinger-backend:manual-83d5a00 >/dev/null
+            cd /opt/quantdinger
+            docker compose -f docker-compose.ghcr.yml exec -T backend python - <<'PYREMOTE'
+            import json,os
+            from dotenv import load_dotenv
+            load_dotenv(os.getenv("QUANTDINGER_ENV_FILE") or "/app/.env",override=False)
+            from app.utils.db import get_db_connection
+            with get_db_connection() as db:
+                cur=db.cursor()
+                cur.execute("SELECT notification_settings FROM qd_users WHERE id=%s FOR UPDATE",(1,))
+                row=cur.fetchone()
+                if not row: raise SystemExit("Configured user unavailable")
+                before=json.loads(row["notification_settings"] or "{}")
+                after=dict(before,language="zh-CN")
+                cur.execute("UPDATE qd_users SET notification_settings=%s WHERE id=%s",(json.dumps(after,ensure_ascii=False),1))
+                assert cur.rowcount==1
+                cur.execute("SELECT notification_settings FROM qd_users WHERE id=%s",(1,))
+                stored=json.loads(cur.fetchone()["notification_settings"])
+                preserved={k:v for k,v in stored.items() if k!="language"}=={k:v for k,v in before.items() if k!="language"}
+                assert stored["language"]=="zh-CN" and preserved
+                db.commit()
+                cur.close()
+            print("NOTIFICATION_LOCALE_CHECK",json.dumps({"chinese":True,"other_settings_preserved":preserved}))
+            PYREMOTE
+            for attempt in $(seq 1 12); do
+              if docker manifest inspect ghcr.io/yyitroad/quantdinger-backend:manual-d769677 >/dev/null 2>&1; then break; fi
+              if [ "$attempt" -eq 12 ]; then echo "Candidate image unavailable"; exit 1; fi
+              sleep 10
+            done
+            docker image pull ghcr.io/yyitroad/quantdinger-backend:manual-d769677
+            docker image inspect ghcr.io/yyitroad/quantdinger-backend:manual-d769677 >/dev/null
             echo "Candidate image cached; running services unchanged."
