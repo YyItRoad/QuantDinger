@@ -3,7 +3,7 @@
 import json
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from app.services.notifications.email_templates import render_detail_email, strategy_messages
@@ -12,6 +12,7 @@ from app.services.signal_notifier import SignalNotifier
 from app.services.user_preferences import get_notification_settings, VALID_NOTIFICATION_CHANNELS
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
+from app.utils.timeutil import to_utc_iso
 
 logger = get_logger(__name__)
 _META = "_discipline_notice"
@@ -60,6 +61,16 @@ def _display_number(value):
         return "0"
     text = format(number, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _display_event_time(value):
+    """复用原时间解析约定，展示统一为东八区秒精度，原业务时间不改。"""
+    utc_iso = to_utc_iso(value)
+    if utc_iso is None:
+        return str(value)
+    # 先归一 UTC 再转换，避免给已带 +08:00 的时间重复加八小时；不依赖机器 TZ。
+    occurred = datetime.fromisoformat(utc_iso.replace("Z", "+00:00"))
+    return occurred.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _update(cur, user_id, notice_id, payload):
@@ -112,6 +123,8 @@ def record_notice(*, user_id, event_key, kind, symbol="", strategy_id=None, **fa
                       "REJECTED": "failed"}.get(fields.get("exchange_status"))
         if status_key:
             fields["exchange_status"] = localized["rebalance"]["statuses"][status_key]
+        if fields.get("occurred_at") is not None:
+            fields["occurred_at"] = _display_event_time(fields["occurred_at"])
         rows = [(label, fields[key]) for key, label in messages["fields"].items()
                 if fields.get(key) is not None and str(fields[key]) != ""]
         message = "\n".join(f"{label}: {value}" for label, value in rows)
