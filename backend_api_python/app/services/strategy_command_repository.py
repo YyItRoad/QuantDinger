@@ -94,14 +94,19 @@ class StrategyCommandRepository:
                 if command_type in {"start", "restart"} or (command_type == "stop" and (payload or {}).get("close_positions")):
                     # 已领取的纪律退出可能正在发送或回查。先确认原请求结果，再允许
                     # 同一接管实例启动或另外提交平仓。未领取的排队请求不阻碍人工介入。
-                    cur.execute("""SELECT 1 FROM qd_quick_trades AS q
-                        JOIN qd_strategies_trading AS s ON s.id=%s AND s.user_id=q.user_id
-                        WHERE q.source='trade_discipline' AND q.status='discipline_sent'
-                          AND q.raw_result->'_discipline_exit'->>'reason'='adoption_start_failed_unattended'
-                          AND q.raw_result->'_discipline_exit'->'start_failure'->>'strategy_id'=s.id::text
-                        LIMIT 1""", (int(strategy_id),))
-                    if cur.fetchone():
-                        raise RuntimeError("持仓纪律退出结果待确认，请稍后重试")
+                    cur.execute("""SELECT user_id FROM qd_strategies_trading WHERE id=%s
+                        AND trading_config->'position_management'->>'discipline_adoption_key' IS NOT NULL""",
+                                (int(strategy_id),))
+                    discipline_owner = cur.fetchone()
+                    if discipline_owner:
+                        cur.execute("""SELECT 1 FROM qd_quick_trades
+                            WHERE user_id=%s AND source='trade_discipline' AND status='discipline_sent'
+                              AND raw_result->'_discipline_exit'->>'key' IS NOT NULL
+                              AND raw_result->'_discipline_exit'->>'reason'='adoption_start_failed_unattended'
+                              AND raw_result->'_discipline_exit'->'start_failure'->>'strategy_id'=%s
+                            LIMIT 1""", (discipline_owner["user_id"], str(strategy_id)))
+                        if cur.fetchone():
+                            raise RuntimeError("持仓纪律退出结果待确认，请稍后重试")
                 cur.execute(
                     """
                     SELECT * FROM qd_strategy_commands
