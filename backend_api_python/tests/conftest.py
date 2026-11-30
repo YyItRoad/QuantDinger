@@ -29,6 +29,17 @@ import pytest
 from app import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolated_exchange_request_guard(monkeypatch):
+    from app.utils import exchange_request_guard as module
+
+    guard = module.ExchangeRequestGuard()
+    for budget in guard.budgets.values():
+        budget._redis_url = ""
+    monkeypatch.setattr(module, "exchange_request_guard", guard)
+    return guard
+
+
 @pytest.fixture(scope="session")
 def app():
     """Create application for testing."""
@@ -50,3 +61,17 @@ def discipline_product_catalog(monkeypatch):
     # 模拟目前只同步了 USDT 的目录，USDC 用各用例提供的交易所元数据。
     monkeypatch.setattr(position_evidence, "get_catalog_product", lambda *, symbol, **scope:
                         {"settle_currency": "USDT"} if symbol.endswith("/USDT") else None)
+
+
+@pytest.fixture
+def equity_market_clock(monkeypatch):
+    """Keep broker submission tests independent of the machine's wall clock."""
+    from datetime import datetime, timezone
+    from app.services import market_schedule
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 25, 15, tzinfo=timezone.utc).astimezone(tz or timezone.utc)
+
+    monkeypatch.setattr(market_schedule, "datetime", Clock)

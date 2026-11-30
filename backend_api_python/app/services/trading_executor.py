@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -29,15 +31,21 @@ from app.services.market_context import (
     normalize_exchange_id,
     normalize_market_type,
 )
+from app.services.market_schedule import equity_order_session_error
 from app.services.strategy_runtime.health import record_runtime_heartbeat
+from app.services.strategy_runtime.price_freshness import (
+    filter_execution_prices, daily_signal_wait_reason, execution_price_age_limit,
+)
 from app.services.strategy_runtime.identity import ensure_strategy_run, finish_strategy_run
 from app.services.strategy_runtime.order_intents import OrderIntentService
 from app.services.strategy_runtime.scheduler import CooperativeRuntimeScheduler
 from app.services.strategy_runtime.state import RuntimeStateStore
+from app.services.strategy_runtime.cooldown import exchange_cooldown_seconds
 from app.services.pending_orders.rebalance_batches import rebalance_batch
 from app.services.strategy_runtime.live_portfolio import refresh_members, positions_by_symbol, available_strategy_cash, pricing_members
 from app.services.strategy_runtime.cancellations import persist_cancellations
 from app.services.strategy_runtime.timeframes import (
+    LiveFrameWarningState,
     completed_bar_token,
     daily_equity_execution_policy,
     equity_daily_frames_ready,
@@ -139,6 +147,8 @@ class TradingExecutor:
             try:
                 self._preflight_live_strategy(strategy_id)
             except Exception as exc:
+                if exchange_cooldown_seconds(exc):
+                    self._defer_exchange_start(strategy_id, exc)
                 self._last_start_failure = str(exc or "strategyV2.livePreflightFailed")
                 logger.warning("Strategy %s live preflight rejected: %s", strategy_id, exc)
                 return False
@@ -416,6 +426,16 @@ class TradingExecutor:
         if conflict:
             raise RuntimeError(live_conflict_message(conflict))
 
+    def _defer_exchange_start(self, strategy_id, error, strategy=None):
+        from app.services.strategy_command_repository import StrategyCommandRepository
+
+        strategy = strategy or self._load_strategy(strategy_id) or {}
+        StrategyCommandRepository().defer_exchange_start(
+            strategy_id, epoch=int(strategy.get("desired_runtime_epoch") or 1),
+            seconds=exchange_cooldown_seconds(error),
+            token=int(self._runtime_fencing_tokens.get(int(strategy_id), 0)),
+        )
+
     def wait_strategy_running(self, strategy_id: int, timeout: float = 3.0) -> Tuple[bool, str]:
         strategy_id = int(strategy_id)
         deadline = time.monotonic() + max(0.5, float(timeout))
@@ -474,10 +494,11 @@ class TradingExecutor:
         *,
         persist_status: bool = True,
         preserve_run: bool = False,
+        cancel_orders: bool = True,
     ) -> bool:
         strategy_id = int(strategy_id)
         try:
-            if not preserve_run:
+            if not preserve_run and cancel_orders:
                 try:
                     strategy = self._load_strategy(strategy_id) or {}
                     if str(strategy.get("execution_mode") or "signal").strip().lower() == "signal":
@@ -627,6 +648,7 @@ class TradingExecutor:
                     signal_timestamp=signal_ts,
                     market_type=str(row.get("market_type") or strategy.get("market_type") or "swap"),
                     execution_mode="live",
+                    market_category=str(strategy.get("market_category") or ""),
                     leverage=leverage,
                     reason="user_stop_and_close",
                     exit_reason=exit_reason,
@@ -715,6 +737,7 @@ class TradingExecutor:
                     signal_timestamp=signal_ts,
                     market_type=str(row.get("market_type") or strategy.get("market_type") or "spot"),
                     execution_mode="signal",
+                    market_category=str(strategy.get("market_category") or ""),
                     leverage=leverage,
                     reason="user_stop_and_close",
                     notification_config=notification_config,
@@ -763,6 +786,7 @@ class TradingExecutor:
         state_store: RuntimeStateStore | None = None
         session: StrategyV2LiveSession | None = None
         strategy = None
+        cooldown_exit = False
         try:
             strategy = self._load_strategy(strategy_id)
             if not strategy:
@@ -784,7 +808,12 @@ class TradingExecutor:
 
                 exchange_config = resolve_exchange_config(exchange_config, user_id=user_id)
 
-            service = StrategyV2BacktestService()
+            from functools import partial
+            from app.services.strategy_v2.market_data import load_strategy_frame
+
+            service = StrategyV2BacktestService(frame_fetcher=partial(
+                load_strategy_frame, required_warmup_bars=max(1, program.manifest.warmup_bars),
+            ))
             now = datetime.now(timezone.utc)
             candidates, universe_id = resolve_position_management_candidates(
                 trading_config,
@@ -819,6 +848,7 @@ class TradingExecutor:
 
             frequency = program.manifest.driving_frequency
             ready_universe_symbols: set[str] = set()
+            frame_warning_state = LiveFrameWarningState()
 
             def fetch_runtime_frames() -> dict[str, dict[str, pd.DataFrame]]:
                 refresh_members(
@@ -843,6 +873,7 @@ class TradingExecutor:
                     candidates=candidates,
                     manifest=program.manifest,
                     end_date=frame_end,
+                    warning_state=frame_warning_state,
                     warn=lambda message: append_strategy_log(
                         strategy_id,
                         "warning",
@@ -895,6 +926,7 @@ class TradingExecutor:
             frequency_frames = fetch_runtime_frames()
             frames = frequency_frames[frequency]
             runtime_price_client: Dict[str, Any] = {}
+            equity_quotes: dict[str, dict[str, Any]] = {}
 
             positions = {}
             def runtime_prices() -> dict[str, float]:
@@ -905,6 +937,7 @@ class TradingExecutor:
                     priced,
                     exchange_config,
                     runtime_price_client,
+                    equity_quotes=equity_quotes,
                 )
 
             initial_capital = float(
@@ -922,6 +955,7 @@ class TradingExecutor:
                 program.manifest.universe.reference,
                 _latest_frame_timestamp(frames) or pd.Timestamp.now(tz="UTC"),
             )
+            schedule_timezone = self._load_schedule_timezone(user_id)
             session = StrategyV2LiveSession(
                 code=code,
                 program=program,
@@ -931,7 +965,7 @@ class TradingExecutor:
                 params=runtime_params,
                 deployment_risk=trading_config.get("deployment_risk"),
                 universe_members=initial_universe_members,
-                schedule_timezone=self._load_schedule_timezone(user_id),
+                schedule_timezone=schedule_timezone,
                 max_memory_mb=int(
                     os.getenv("STRATEGY_RUNTIME_SANDBOX_MEMORY_MB", "2048") or 2048
                 ),
@@ -1050,6 +1084,7 @@ class TradingExecutor:
             event_driven_bars = bool(
                 _env_enabled("BAR_CLOSE_EVENT_SCHEDULER_ENABLED", default=True)
                 and daily_policy is None
+                and not program.manifest.schedules
                 and bot_type not in {"grid", "martingale", "layered_martingale"}
                 and not program.has_handler("on_price_tick")
                 and supports_bar_close_events(frequency, candidates)
@@ -1115,6 +1150,9 @@ class TradingExecutor:
             last_market_data_failure_key = ""
             last_market_data_log_at = 0.0
             signal_data_error = ""
+            daily_wait_reason = ""
+            daily_wait_logged_at = 0.0
+            last_execution_session_error = ""
             strategy_name = str(strategy.get("strategy_name") or f"strategy_{strategy_id}")
             notification_config = _json_object(strategy.get("notification_config"))
             leverage = max(1.0, float(trading_config.get("leverage") or strategy.get("leverage") or 1))
@@ -1130,17 +1168,23 @@ class TradingExecutor:
                     token=self.runtime_fencing_token(strategy_id),
                 ):
                     return
+            runtime_trigger = (
+                "bar_close_event"
+                if event_driven_bars
+                else "wall_clock_schedule"
+                if program.manifest.schedules
+                else "runtime_poll"
+            )
             append_strategy_log(
                 strategy_id,
                 "info",
                 f"Strategy runtime ready: instruments={len(ready_universe_symbols)}, "
                 f"timeframe={frequency}, "
-                f"mode={execution_mode}, trigger={'bar_close_event' if event_driven_bars else 'runtime_poll'}",
+                f"mode={execution_mode}, trigger={runtime_trigger}",
             )
             # A preparation event must not execute the initial trading callback.
             # Yield makes scheduler readiness observable before the first risk tick.
-            if self.external_bar_triggers:
-                yield 0.0
+            yield 0.0
 
             while self._is_strategy_running(strategy_id, stop_event):
                 cycle_started = time.monotonic()
@@ -1171,9 +1215,31 @@ class TradingExecutor:
                         symbol_key: value
                         for symbol_key, value in last_prices.items()
                         if price_clock - last_price_seen_at.get(symbol_key, 0.0)
-                        <= price_stale_after
+                        <= execution_price_age_limit(symbol_key, price_stale_after, execution_mode)
                     }
-                    if not active_prices:
+                    risk_timestamp = pd.Timestamp.now(tz="UTC")
+                    execution_session_error = ""
+                    if execution_mode == "live":
+                        execution_session_error = next((
+                            error for market in sorted({str(member.get("market") or "") for member in candidates})
+                            if (error := equity_order_session_error(market, now=risk_timestamp))
+                        ), "")
+                    if execution_session_error != last_execution_session_error:
+                        if execution_session_error:
+                            append_strategy_log(
+                                strategy_id, "info",
+                                f"Equity strategy execution paused ({execution_session_error}); "
+                                "protection and signals will be re-evaluated during regular trading hours. "
+                                "Accepted orders continue reconciliation.",
+                            )
+                        last_execution_session_error = execution_session_error
+                    execution_session_open = not execution_session_error
+                    active_prices = filter_execution_prices(
+                        active_prices, equity_quotes,
+                        now=risk_timestamp, execution_mode=execution_mode,
+                    )
+                    price_feed_ready = bool(active_prices) or execution_session_error == "equity_market_closed"
+                    if not price_feed_ready:
                         if not stale_price_logged:
                             append_strategy_log(
                                 strategy_id,
@@ -1181,7 +1247,7 @@ class TradingExecutor:
                                 "Live price is stale; new entries and runtime exits are paused until recovery",
                             )
                             stale_price_logged = True
-                    elif stale_price_logged:
+                    elif active_prices and stale_price_logged:
                         append_strategy_log(strategy_id, "info", "Live price feed recovered")
                         stale_price_logged = False
                     if (
@@ -1248,10 +1314,9 @@ class TradingExecutor:
                         total_value=current_equity,
                         available_cash=available_strategy_cash(current_equity, positions, candidates, leverage, active_prices),
                     )
-                    risk_timestamp = pd.Timestamp.now(tz="UTC")
                     equity_intents, equity_messages, equity_stop_reason = (
                         session.evaluate_equity_risk(timestamp=risk_timestamp)
-                        if active_prices and positions_prices_fresh
+                        if execution_session_open and active_prices and positions_prices_fresh
                         else ([], [], "")
                     )
                     if equity_stop_reason:
@@ -1315,7 +1380,7 @@ class TradingExecutor:
                             f"Equity risk exit submission failed and will retry: {equity_stop_reason}",
                         )
 
-                    protection_intents = [] if equity_stop_reason else session.evaluate_protections(
+                    protection_intents = [] if equity_stop_reason or not execution_session_open else session.evaluate_protections(
                         active_prices,
                         timestamp=risk_timestamp,
                     )
@@ -1366,6 +1431,7 @@ class TradingExecutor:
                     # async order cannot be emitted again on the next tick.
                     if (
                         execution_mode == "live"
+                        and execution_session_open
                         and not equity_stop_reason
                         and active_prices
                         and bot_type in {"martingale", "layered_martingale"}
@@ -1414,7 +1480,7 @@ class TradingExecutor:
                                         ),
                                     },
                                 })
-                    if not equity_stop_reason and signal_evaluation_enabled and _signal_cycle_due(
+                    if execution_session_open and not equity_stop_reason and signal_evaluation_enabled and _signal_cycle_due(
                         cycle_started=cycle_started,
                         next_signal_poll=next_signal_poll,
                         bar_event_triggered=bar_event_triggered,
@@ -1430,17 +1496,29 @@ class TradingExecutor:
                             if str(member.get("key") or "") in ready_universe_symbols
                         ]
                         current_bar_token = signal_bar_targets(signal_members, frequency, frames)
+                        try:
+                            schedule_clock = pd.Timestamp.now(tz=schedule_timezone)
+                        except Exception:
+                            schedule_clock = pd.Timestamp.now(tz="UTC")
+                        schedule_due = bool(
+                            program.manifest.schedules
+                            and session.has_due_schedule(schedule_clock)
+                        )
                         if signal_session is not None:
                             current_bar_token = int(signal_session.timestamp())
                         has_new_closed_bar = (
                             initial_frames_pending
                             or current_bar_token != last_signal_bar_token
                         ) and (not daily_policy or signal_session is not None) and not candles_settling(signal_members, frequency, frames)
-                        if has_new_closed_bar:
+                        if has_new_closed_bar or schedule_due:
                             # Startup already warmed the complete frame bundle.
                             # Every later trigger extends the shared cache only
                             # for the newly completed candle window.
-                            if not initial_frames_pending or daily_policy or not runtime_frames_ready(frequency_frames, signal_members):
+                            if has_new_closed_bar and (
+                                not initial_frames_pending
+                                or daily_policy
+                                or not runtime_frames_ready(frequency_frames, signal_members)
+                            ):
                                 frequency_frames = fetch_runtime_frames()
                                 frames = frequency_frames[frequency]
                                 signal_members = [
@@ -1448,8 +1526,17 @@ class TradingExecutor:
                                     if str(member.get("key") or "") in ready_universe_symbols
                                 ]
                             if not runtime_frames_ready(frequency_frames, signal_members):
+                                from app.services.strategy_runtime.candle_readiness import frame_is_current
+
+                                missing_bars = [
+                                    f"{member['key']}@{tf}"
+                                    for tf, bundle in frequency_frames.items()
+                                    for member in signal_members
+                                    if not frame_is_current(bundle.get(str(member['key'])), member, tf)
+                                ]
                                 raise MarketDataUnavailableError(classify_market_data_failure(
-                                    "Incomplete K-line history: latest closed candle is not ready",
+                                    "Incomplete K-line history: latest closed candle is not ready; "
+                                    + ", ".join(missing_bars[:10]),
                                     exchange_id=str(primary.get("exchange_id") or ""),
                                     market_type=str(primary.get("market_type") or ""),
                                     symbol=str(primary.get("symbol") or ""), timeframe=frequency,
@@ -1470,6 +1557,7 @@ class TradingExecutor:
                                     ),
                                     exchange_config,
                                     runtime_price_client,
+                                    equity_quotes=equity_quotes,
                                 )
                                 daily_price_clock = time.monotonic()
                                 for symbol_key, value in daily_prices.items():
@@ -1481,8 +1569,12 @@ class TradingExecutor:
                                     for symbol_key, value in last_prices.items()
                                     if daily_price_clock
                                     - last_price_seen_at.get(symbol_key, 0.0)
-                                    <= price_stale_after
+                                    <= execution_price_age_limit(symbol_key, price_stale_after, execution_mode)
                                 }
+                                active_prices = filter_execution_prices(
+                                    active_prices, equity_quotes,
+                                    now=pd.Timestamp.now(tz="UTC"), execution_mode=execution_mode,
+                                )
                             latest_frame_timestamp = _latest_frame_timestamp(frames)
                             frame_advanced = bool(
                                 initial_frames_pending
@@ -1494,6 +1586,20 @@ class TradingExecutor:
                                 )
                             )
                             if daily_policy:
+                                wait_reason = daily_signal_wait_reason(
+                                    daily_members, active_prices, last_price_seen_at,
+                                    clock=time.monotonic(), max_age=price_stale_after,
+                                    quotes=equity_quotes, now=pd.Timestamp.now(tz="UTC"),
+                                    execution_mode=execution_mode,
+                                )
+                                if wait_reason:
+                                    signal_data_error = "marketData.incomplete_market_data"
+                                    if not daily_wait_reason or time.monotonic() - daily_wait_logged_at >= 60:
+                                        append_strategy_log(strategy_id, "warning", wait_reason)
+                                        daily_wait_logged_at = time.monotonic()
+                                elif daily_wait_reason:
+                                    append_strategy_log(strategy_id, "info", "Daily signal quote requirements recovered")
+                                daily_wait_reason = wait_reason
                                 frame_advanced = bool(
                                     frame_advanced
                                     and equity_daily_execution_session(*daily_policy) == signal_session
@@ -1503,14 +1609,9 @@ class TradingExecutor:
                                         signal_session,
                                         daily_policy[0],
                                     )
-                                    and all(
-                                        str(member["key"]) in active_prices
-                                        and time.monotonic() - last_price_seen_at.get(str(member["key"]), 0.0)
-                                        <= price_stale_after
-                                        for member in daily_members
-                                    )
+                                    and not wait_reason
                                 )
-                            if frame_advanced:
+                            if frame_advanced or schedule_due:
                                 begin_signal_cycle = getattr(
                                     self.order_gateway,
                                     "begin_signal_cycle",
@@ -1521,6 +1622,7 @@ class TradingExecutor:
                                 intents, messages, timestamp = session.process(
                                     frames,
                                     frequency_frames=frequency_frames,
+                                    schedule_time=schedule_clock,
                                     universe_members=resolve_universe(
                                         program.manifest.universe.reference,
                                         latest_frame_timestamp or pd.Timestamp.now(tz="UTC"),
@@ -1534,14 +1636,36 @@ class TradingExecutor:
                                         intent.position_side,
                                     ) not in protected
                                 ]
-                                pending_count += len(intents)
+                                if daily_policy:
+                                    append_strategy_log(strategy_id, "info",
+                                        f"Daily signal evaluated: session={signal_session.date()}, "
+                                        f"instruments={len(daily_members)}, intents={len(intents)}, "
+                                        f"broker={account_exchange or 'none'}")
                                 for message in messages:
                                     append_strategy_log(strategy_id, "info", message)
-                                with rebalance_batch(
-                                    strategy_id=strategy_id, run_id=run_id, timestamp=timestamp,
-                                    enabled=program.manifest.strategy_type == "portfolio",
-                                ) as group_id:
+                                with ExitStack() as batch_contexts:
+                                    batch_ids = {}
                                     for intent in intents:
+                                        batch_timestamp = (
+                                            intent.signal_time
+                                            if program.manifest.schedules and intent.signal_time is not None
+                                            else timestamp
+                                        )
+                                        if batch_timestamp not in batch_ids:
+                                            batch_ids[batch_timestamp] = batch_contexts.enter_context(rebalance_batch(
+                                                strategy_id=strategy_id, run_id=run_id, timestamp=batch_timestamp,
+                                                enabled=program.manifest.strategy_type == "portfolio",
+                                                user_id=user_id, execution_mode=execution_mode,
+                                                runtime_fencing_token=self.runtime_fencing_token(strategy_id),
+                                            ))
+                                            if batch_ids[batch_timestamp] is None:
+                                                append_strategy_log(
+                                                    strategy_id, "warning",
+                                                    f"strategyV2.rebalanceReplaySkipped:{batch_timestamp}",
+                                                )
+                                        if batch_ids[batch_timestamp] is None:
+                                            continue
+                                        pending_count += 1
                                         submitted = self._execute_strategy_v2_intent(
                                             strategy_id=strategy_id,
                                             strategy_name=strategy_name,
@@ -1560,7 +1684,7 @@ class TradingExecutor:
                                             current_price_override=active_prices.get(str(intent.symbol)) if daily_policy else None,
                                             strategy_run_id=run_id,
                                             direction_mode=direction_mode,
-                                            rebalance_group_id=group_id,
+                                            rebalance_group_id=batch_ids[batch_timestamp],
                                         )
                                         if intent.client_order_id:
                                             session.context.update_order_statuses({
@@ -1578,9 +1702,10 @@ class TradingExecutor:
                                 )
                                 if callable(finish_signal_cycle):
                                     finish_signal_cycle(run_id)
-                                initial_frames_pending = False
-                                last_signal_bar_token = current_bar_token
-                                last_processed_frame_timestamp = latest_frame_timestamp
+                                if frame_advanced:
+                                    initial_frames_pending = False
+                                    last_signal_bar_token = current_bar_token
+                                    last_processed_frame_timestamp = latest_frame_timestamp
                         next_signal_poll = cycle_started + signal_poll
                     if stop_event.is_set() or (self.runtime_guard and not self.runtime_guard(strategy_id)):
                         break
@@ -1595,13 +1720,15 @@ class TradingExecutor:
                         last_prices,
                         pending_count,
                         loop_latency_ms=int((time.monotonic() - cycle_started) * 1000),
-                        status="healthy" if active_prices and not signal_data_error else "degraded",
-                        last_error=signal_data_error or ("" if active_prices else "live_price_stale"),
+                        status="healthy" if price_feed_ready and not signal_data_error else "degraded",
+                        last_error=signal_data_error or ("" if price_feed_ready else execution_session_error or "live_price_stale"),
                         price_source=str(price_feed_meta.get("source") or "exchange_rest"),
                         price_age_ms=int(price_feed_meta.get("age_ms") or 0),
                         trigger_mode=(
                             "realtime_price"
                             if bot_type in {"martingale", "layered_martingale"}
+                            else "wall_clock_schedule"
+                            if program.manifest.schedules
                             else "closed_bar_event"
                             if event_driven_bars
                             else "closed_bar"
@@ -1620,6 +1747,8 @@ class TradingExecutor:
                         market_ready=bool(active_prices),
                         event_driven=event_driven_bars,
                     )
+                    if program.manifest.schedules:
+                        wait_seconds = min(wait_seconds, signal_poll)
                     if equity_stop_reason and not equity_submission_failed:
                         exit_reason = f"equity risk stopped: {equity_stop_reason}"
                         self._last_exit_reason[strategy_id] = exit_reason
@@ -1632,12 +1761,13 @@ class TradingExecutor:
                         last_market_data_failure_key = ""
                         last_market_data_log_at = 0.0
                 except Exception as exc:
-                    if isinstance(exc, MarketDataUnavailableError) or str(exc) == "strategyV2.noMarketData":
-                        next_signal_poll = cycle_started + signal_poll
+                    cooldown_seconds = exchange_cooldown_seconds(exc)
+                    if cooldown_seconds or isinstance(exc, MarketDataUnavailableError) or str(exc) == "strategyV2.noMarketData":
+                        next_signal_poll = cycle_started + max(signal_poll, cooldown_seconds)
                         failure = (
                             exc.failure
                             if isinstance(exc, MarketDataUnavailableError)
-                            else classify_market_data_failure("No usable market data")
+                            else classify_market_data_failure(str(exc) if cooldown_seconds else "No usable market data")
                         )
                         failure_key = "|".join((
                             failure.code,
@@ -1645,19 +1775,17 @@ class TradingExecutor:
                             failure.market_type,
                             failure.symbol,
                             failure.timeframe,
-                            failure.technical_detail,
+                            "" if failure.code == "rate_limited" else failure.technical_detail,
                         ))
                         signal_data_error = f"marketData.{failure.code}"
-                        logger.warning(
-                            "Strategy %s market data unavailable (%s): %s",
-                            strategy_id,
-                            failure.code,
-                            failure.technical_detail or failure.message,
-                        )
                         if (
                             failure_key != last_market_data_failure_key
                             or cycle_started - last_market_data_log_at >= 60.0
                         ):
+                            logger.warning(
+                                "Strategy %s market data unavailable (%s): %s",
+                                strategy_id, failure.code, failure.technical_detail or failure.message,
+                            )
                             append_strategy_log(
                                 strategy_id,
                                 "warning",
@@ -1696,12 +1824,18 @@ class TradingExecutor:
         except Exception as exc:
             exit_reason = str(exc)
             self._last_exit_reason[strategy_id] = exit_reason
-            logger.exception("Strategy %s stopped after runtime failure", strategy_id)
-            if isinstance(exc, MarketDataUnavailableError):
-                append_strategy_log(strategy_id, "error", format_market_data_log(exc.failure))
+            cooldown_exit = bool(exchange_cooldown_seconds(exc))
+            if cooldown_exit:
+                self._defer_exchange_start(strategy_id, exc, strategy)
+                logger.warning("Strategy %s waiting for exchange cooldown", strategy_id)
             else:
-                append_strategy_log(strategy_id, "error", exit_reason)
-            if not self.runtime_guard or self.runtime_guard(strategy_id):
+                logger.exception("Strategy %s stopped after runtime failure", strategy_id)
+            level = "warning" if cooldown_exit else "error"
+            if isinstance(exc, MarketDataUnavailableError):
+                append_strategy_log(strategy_id, level, format_market_data_log(exc.failure))
+            else:
+                append_strategy_log(strategy_id, level, exit_reason)
+            if not cooldown_exit and (not self.runtime_guard or self.runtime_guard(strategy_id)):
                 self._mark_stopped(
                     strategy_id,
                     expected_epoch=int(strategy.get("desired_runtime_epoch") or 1) if strategy else None,
@@ -1737,7 +1871,7 @@ class TradingExecutor:
             if market_price_feed is not None:
                 market_price_feed.release()
             with self.lock:
-                preserve_run = strategy_id in self._runtime_handoff_ids
+                preserve_run = cooldown_exit or strategy_id in self._runtime_handoff_ids
             if self.external_bar_triggers and self.runtime_guard and not self.runtime_guard(strategy_id):
                 # A replacement may already have resumed this run under a new lease.
                 preserve_run = True
@@ -1794,9 +1928,9 @@ class TradingExecutor:
         frame_aliases = (str(intent.symbol), str(member.get("key") or ""))
         frame = _instrument_frame(frames, intent_key, *frame_aliases)
         price = float(current_price_override or 0)
-        if price <= 0 and frame is not None and not frame.empty:
+        if (not math.isfinite(price) or price <= 0) and frame is not None and not frame.empty:
             price = float(frame["close"].iloc[-1])
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             raise RuntimeError(f"strategyV2.priceUnavailable:{intent.symbol}")
 
         symbol = str(member.get("symbol") or "")
@@ -1830,7 +1964,7 @@ class TradingExecutor:
                 target_amount,
                 direction_mode=direction_mode,
             )
-        if market_type == "spot" and target_amount < -1e-12:
+        if market_type == "spot" and member.get("market") != "Futures" and target_amount < -1e-12:
             raise RuntimeError("strategyV2.spotShortUnsupported")
 
         closes_position = abs(target_amount) <= 1e-12 and abs(current_amount) > 1e-12
@@ -1859,6 +1993,8 @@ class TradingExecutor:
         if abs(target_amount - current_amount) * price < MIN_LIVE_ORDER_NOTIONAL and not closes_position:
             return False
 
+        if not math.isfinite(target_amount - current_amount):
+            raise RuntimeError("strategyV2.invalidOrderSize")
         requests = self._order_plan(current_amount, target_amount)
         if (
             execution_mode == "live"
@@ -1929,6 +2065,10 @@ class TradingExecutor:
         ):
             return False
         if requested_execution_mode == "live":
+            if equity_order_session_error(
+                str(values.get("market_category") or strategy.get("market_category") or "")
+            ):
+                return False
             from app.services.strategy_live_guard import (
                 StrategyDirectionModeViolation,
                 validate_strategy_signal_direction,
@@ -2021,6 +2161,7 @@ class TradingExecutor:
             signal_timestamp=int(values.get("signal_ts") or time.time()),
             market_type=str(values.get("market_type") or "spot"),
             execution_mode=str(values.get("execution_mode") or "signal"),
+            market_category=str(values.get("market_category") or strategy.get("market_category") or ""),
             exchange_id=str((values.get("exchange_config") or {}).get("exchange_id") or ""),
             credential_id=int((values.get("exchange_config") or {}).get("credential_id") or 0),
             rebalance_group_id=str(values.get("rebalance_group_id") or ""),
@@ -2331,6 +2472,11 @@ class TradingExecutor:
                     self._mark_stopped(strategy_id)
                     break
                 yield tick_seconds
+        except Exception as exc:
+            if exchange_cooldown_seconds(exc):
+                with self.lock:
+                    self._runtime_handoff_ids.add(strategy_id)
+            raise
         finally:
             grid_price_feed.release()
             with self.lock:
@@ -2918,22 +3064,33 @@ class TradingExecutor:
         leverage: float = 1.0,
         market_type: str = "spot",
     ) -> float:
+        value = float(intent.value)
+        if not all(math.isfinite(number) for number in (current, capital, price, leverage, value)):
+            raise RuntimeError("strategyV2.invalidOrderSize")
+        if price <= 0:
+            raise RuntimeError("strategyV2.invalidOrderSize")
         notional_multiplier = (
             max(1.0, float(leverage or 1.0))
             if str(market_type or "").lower() != "spot"
             else 1.0
         )
         if intent.kind == "quantity":
-            return current + float(intent.value)
-        if intent.kind == "value":
-            return current + float(intent.value) * notional_multiplier / price
-        if intent.kind == "target_quantity":
-            return float(intent.value)
-        if intent.kind == "target_value":
-            return float(intent.value) * notional_multiplier / price
-        if intent.kind == "target_percent":
-            return capital * float(intent.value) * notional_multiplier / price
-        raise RuntimeError(f"strategyV2.orderKindUnsupported:{intent.kind}")
+            target = current + value
+        elif intent.kind in {"value", "target_value", "target_percent"}:
+            notional = (capital * value if intent.kind == "target_percent" else value) * notional_multiplier
+            if notional == 0 and value != 0 and (intent.kind != "target_percent" or capital != 0):
+                raise RuntimeError("strategyV2.invalidOrderSize")
+            converted = notional / price
+            if not math.isfinite(converted) or (notional != 0 and converted == 0):
+                raise RuntimeError("strategyV2.invalidOrderSize")
+            target = current + converted if intent.kind == "value" else converted
+        elif intent.kind == "target_quantity":
+            target = value
+        else:
+            raise RuntimeError(f"strategyV2.orderKindUnsupported:{intent.kind}")
+        if not math.isfinite(target):
+            raise RuntimeError("strategyV2.invalidOrderSize")
+        return target
 
     @staticmethod
     def _direction_constrained_target(
@@ -3114,7 +3271,7 @@ class TradingExecutor:
         return positions_by_symbol(self, strategy_id, candidates, strategy or self._load_strategy(strategy_id))
 
     @staticmethod
-    def _live_prices(candidates: list[dict[str, Any]]) -> dict[str, float]:
+    def _live_prices(candidates: list[dict[str, Any]], *, equity_quotes=None) -> dict[str, float]:
         prices: dict[str, float] = {}
         groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for member in candidates:
@@ -3136,6 +3293,8 @@ class TradingExecutor:
                 for member in members:
                     symbol = str(member.get("symbol") or "")
                     ticker = quotes.get(symbol) or quotes.get(symbol.upper()) or {}
+                    if equity_quotes is not None and market in {"USStock", "HKStock", "CNStock", "AStock"}:
+                        equity_quotes[str(member.get("key") or "")] = dict(ticker)
                     price = float(ticker.get("last") or ticker.get("close") or 0)
                     if price > 0:
                         prices[str(member.get("key") or "")] = price
@@ -3155,19 +3314,27 @@ class TradingExecutor:
         candidates: list[dict[str, Any]],
         exchange_config: dict[str, Any],
         client_holder: dict[str, Any],
+        *,
+        equity_quotes=None,
     ) -> dict[str, float]:
+        exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
+        mark_first = [
+            member for member in candidates
+            if exchange_id == "binance" and member.get("market") == "Crypto"
+            and str(member.get("market_type") or "swap").strip().lower() == "swap"
+        ]
         standard_candidates = [
             member
             for member in candidates
             if str(
                 member.get("api_family") or member.get("market_type") or "spot"
-            ).strip().lower() in {"spot", "swap"}
+            ).strip().lower() in {"spot", "swap"} and member not in mark_first
         ]
-        prices = cls._live_prices(standard_candidates) if standard_candidates else {}
+        quote_options = {"equity_quotes": equity_quotes} if equity_quotes is not None else {}
+        prices = cls._live_prices(standard_candidates, **quote_options) if standard_candidates else {}
         from app.services.live_trading.factory import create_client
         from app.services.live_trading.symbols import to_okx_spot_inst_id, to_okx_swap_inst_id
 
-        exchange_id = str(exchange_config.get("exchange_id") or "").strip().lower()
         for member in candidates:
             if str(member.get("market") or "") != "Crypto":
                 continue
@@ -3222,6 +3389,9 @@ class TradingExecutor:
                     instrument_id or symbol,
                     exc,
                 )
+        missing = [member for member in mark_first if str(member.get("key") or "") not in prices]
+        if missing:
+            prices.update(cls._live_prices(missing, **quote_options))
         return prices
 
     @staticmethod

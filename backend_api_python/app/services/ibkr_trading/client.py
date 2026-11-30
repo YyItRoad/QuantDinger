@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
 
 from app.utils.logger import get_logger
+from app.utils.broker_order_validation import order_number
 from app.utils.local_brokers import require_local_desktop_brokers_allowed
 from app.services.ibkr_trading.symbols import normalize_symbol, format_display_symbol
 
@@ -307,6 +308,7 @@ class IBKRClient:
             OrderResult
         """
         try:
+            quantity = order_number(quantity)
             self._ensure_connected()
             _ensure_ib_insync()
             
@@ -362,6 +364,8 @@ class IBKRClient:
             OrderResult
         """
         try:
+            quantity = order_number(quantity)
+            price = order_number(price)
             self._ensure_connected()
             _ensure_ib_insync()
             
@@ -403,12 +407,24 @@ class IBKRClient:
         *,
         take_profit_price: float = 0.0,
         stop_loss_price: float = 0.0,
+        trailing_stop_pct: float = 0.0,
         limit_price: float = 0.0,
         market_type: str = "USStock",
         client_order_id: str = "",
     ) -> OrderResult:
-        """Submit a parent order and attached take-profit/stop-loss orders atomically."""
+        """Submit a bracket and report child acknowledgements separately from entry."""
         try:
+            quantity = order_number(quantity)
+            limit_price = order_number(limit_price, allow_zero=True)
+            take_profit_price = order_number(take_profit_price, allow_zero=True)
+            stop_loss_price = order_number(stop_loss_price, allow_zero=True)
+            from app.services.quick_trade.protection_policy import validate_manual_protection
+            protection = validate_manual_protection({
+                "tp_price": take_profit_price, "sl_price": stop_loss_price,
+                "trailing_stop_pct": trailing_stop_pct,
+                "order_type": "limit" if limit_price else "market",
+            }, exchange_id="ibkr", market_type=market_type)
+            trailing_stop_pct = protection["trailing_stop_pct"]
             self._ensure_connected()
             _ensure_ib_insync()
             contract = self._create_contract(symbol, market_type)
@@ -417,7 +433,7 @@ class IBKRClient:
 
             take_profit_price = float(take_profit_price or 0.0)
             stop_loss_price = float(stop_loss_price or 0.0)
-            if take_profit_price <= 0 and stop_loss_price <= 0:
+            if take_profit_price <= 0 and stop_loss_price <= 0 and trailing_stop_pct <= 0:
                 return OrderResult(success=False, message="Bracket order requires a protection price")
 
             action = "BUY" if side.lower() == "buy" else "SELL"
@@ -455,17 +471,38 @@ class IBKRClient:
                     transmit=False,
                 )
                 children.append(child)
+            if trailing_stop_pct > 0:
+                children.append(ib_insync.Order(
+                    action=exit_action, totalQuantity=quantity, orderType="TRAIL",
+                    trailingPercent=float(trailing_stop_pct) * 100,
+                    account=self._account, parentId=parent.orderId, tif="GTC", transmit=False,
+                ))
             children[-1].transmit = True
 
             trade = self._ib.placeOrder(contract, parent)
-            for child in children:
-                self._ib.placeOrder(contract, child)
-                self._ib.sleep(0.05)
-            self._ib.sleep(2)
+            child_trades = []
+            submission_uncertain = False
+            try:
+                for child in children:
+                    child_trades.append(self._ib.placeOrder(contract, child))
+                    self._ib.sleep(0.05)
+                self._ib.sleep(2)
+            except Exception:
+                submission_uncertain = True
+                logger.warning("IBKR bracket child submission requires reconciliation", exc_info=True)
             result = self._trade_result(trade, message_prefix="Bracket order")
             result.raw["childOrderIds"] = [int(getattr(child, "orderId", 0) or 0) for child in children]
+            child_statuses = [str(getattr(getattr(item, "orderStatus", None), "status", "") or "Unknown") for item in child_trades]
+            result.raw["childOrderStatuses"] = child_statuses
+            confirmed = not submission_uncertain and len(child_statuses) == len(children) and all(
+                status.lower() in {"presubmitted", "submitted", "filled"} for status in child_statuses
+            )
+            rejected = any(status.lower() in {"cancelled", "apicancelled", "inactive"} for status in child_statuses)
+            result.raw["protection_status"] = "attached" if confirmed else "failed" if rejected else "dispatching"
+            result.raw["protection_error"] = "" if confirmed else "quickTrade.protection.reviewRequired"
             result.raw["takeProfitPrice"] = take_profit_price
             result.raw["stopLossPrice"] = stop_loss_price
+            result.raw["trailingStopPct"] = trailing_stop_pct
             return result
         except Exception as e:
             logger.error(f"Bracket order failed: {e}")
@@ -651,21 +688,26 @@ class IBKRClient:
                 raise
             return []
 
-    def get_executions(self, symbol: str = "") -> List[Dict[str, Any]]:
+    def get_executions(self, symbol: str = "", *, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Return normalized account executions for reconciliation."""
         try:
             self._ensure_connected()
             method = getattr(self._ib, "reqExecutions", None)
             if not callable(method):
+                if raise_on_error:
+                    raise RuntimeError("Execution history is unavailable")
                 return []
-            wanted = str(symbol or "").replace("/", "").replace("-", "").upper()
+            wanted = str(symbol or "").strip().upper().removeprefix("USSTOCK:")
             output: List[Dict[str, Any]] = []
             for fill in list(method() or []):
                 contract = getattr(fill, "contract", None)
                 execution = getattr(fill, "execution", None)
                 if execution is None:
                     continue
-                row_symbol = str(getattr(contract, "symbol", "") or "").replace("/", "").replace("-", "").upper()
+                account = str(getattr(self, "_account", "") or "")
+                if account and str(getattr(execution, "acctNumber", "") or "") != account:
+                    continue
+                row_symbol = str(getattr(contract, "symbol", "") or "").strip().upper()
                 if wanted and row_symbol != wanted:
                     continue
                 report = getattr(fill, "commissionReport", None)
@@ -685,9 +727,11 @@ class IBKRClient:
             return output
         except Exception as e:
             logger.error(f"Get executions failed: {e}")
+            if raise_on_error:
+                raise
             return []
     
-    def get_open_orders(self) -> List[Dict[str, Any]]:
+    def get_open_orders(self, *, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """
         Get open orders.
         
@@ -705,6 +749,9 @@ class IBKRClient:
                 order = trade.order
                 contract = trade.contract
                 status = trade.orderStatus
+                account = str(getattr(self, "_account", "") or "")
+                if account and str(getattr(order, "account", "") or "") != account:
+                    continue
                 
                 result.append({
                     "orderId": order.orderId,
@@ -724,6 +771,8 @@ class IBKRClient:
             
         except Exception as e:
             logger.error(f"Get orders failed: {e}")
+            if raise_on_error:
+                raise
             return []
     
     def get_quote(self, symbol: str, market_type: str = "USStock") -> Dict[str, Any]:

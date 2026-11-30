@@ -1,5 +1,7 @@
 # Strategy API V2 策略开发指南
 
+> 当前方德期货仅开放手动交易；期货自动策略下单暂时关闭。下文点值与合约映射说明保留供后续接入。
+
 > 适用范围：当前 QuantDinger 可执行策略契约 Strategy API V2
 > 面向读者：第一次编写策略的用户、指标转策略用户，以及需要同时覆盖回测与实盘的策略开发者
 
@@ -160,7 +162,11 @@ Content-Type: application/json
 
 系统也会规范化部分别名，例如 <code>600519.XSHG</code> → <code>CNStock:600519.SH</code>、<code>BTCUSDT</code> → <code>BTC/USDT</code>。
 
-券商交易的证券统一使用 <code>Market:Symbol</code> 作为策略层规范身份。<code>USStock</code>、<code>HKStock</code>、<code>CNStock</code>、<code>Forex</code>、<code>Futures</code> 和 <code>MOEX</code> 标的后面不要添加 <code>@NASDAQ</code>、<code>@NYSE</code>、<code>@HKEX</code> 或 <code>@spot</code>。运行时会把券商、上市地点等执行元数据单独保存。只有通过交易所路由的 <code>Crypto</code> 身份才携带 <code>@venue:market_type</code> 后缀。
+在明确的港股市场上下文中，纯数字和 HK 前缀别名会统一为五位数字加 <code>.HK</code>。动态股票池成分在行情、策略回调、部署校验和执行中使用同一标识，重复别名合并时保留历史成分区间，不改写公共股票池的原始记录。该规范化不适用于 Crypto 通道的股票产品或期货合约。
+
+该规则覆盖所有 HKStock 股票池：恒生指数（<code>hk_hsi</code>）、恒生科技（<code>hk_tech30</code>）、国企指数（<code>hk_china_enterprises50</code>）、港股通（<code>hk_stock_connect</code>）、ETF（<code>hk_etf</code>）、自定义池及自选列表。股票池和指数仍按时间解析成分；历史行情、因子、持仓和下单均原样使用 <code>get_universe_stocks()</code> / <code>get_index_stocks(...)</code> 返回的规范标识，不截掉市场前缀或 <code>.HK</code>，也不将当前成分硬编码为固定列表。统一标识不会补造历史数据、放宽券商支持范围或绕过每手股数校验。<code>USStock:BRK.B</code> 等美股类别代码保持不变。产品目录的底层股票元数据可以保留 <code>00700</code>，但不能用它替换交易所产品的执行标识。
+
+券商交易的证券统一使用 <code>Market:Symbol</code> 作为策略层规范身份。<code>USStock</code>、<code>HKStock</code>、<code>CNStock</code>、<code>Forex</code>、<code>Futures</code> 和 <code>MOEX</code> 标的后面不要添加 <code>@NASDAQ</code>、<code>@NYSE</code>、<code>@HKEX</code> 或 <code>@spot</code>。运行时会把券商、上市地点等执行元数据单独保存。普通 Crypto 策略源码只使用产品类型后缀 <code>@spot</code> 或 <code>@swap</code>；创建实盘部署时由所选账户凭证提供执行交易所，平台再解析该交易所上的对应产品。只有主动锁定交易所路由，或保留产品目录返回的交易所专属产品时，才使用 <code>@venue:market_type</code>。一旦源码显式指定交易所，该交易所就是数据和执行身份的一部分，系统不能静默替换。
 
 为避免歧义，生产策略应写完整市场前缀。Crypto 未写市场类型时默认为 spot。只有 swap 可以启用合约杠杆。能够解析市场名称并不代表一定有数据或支持实盘，实盘支持范围见第 18 节。
 
@@ -365,12 +371,14 @@ def initialize(context):
 
 - <code>weekday</code> 使用 1–7，1 为星期一。
 - 月度日期超出当月天数时会落在当月最后一天。
-- 日线及更低频率下，具体 <code>time</code> 不用于制造不存在的盘中 bar。
+- 回测中，日线及更低频率下的具体 <code>time</code> 不用于制造不存在的盘中 bar。实盘定时任务使用独立时钟，无新 bar 时也可使用最新已确认数据执行。
 - 回调推荐签名为 <code>callback(context, data)</code>；运行时也会适配只接收 context 的函数。
 - portfolio 策略如果没有定时任务，会调用 <code>on_rebalance</code>。
 - 回测会在每个事件时间戳调用 <code>before_trading_start</code> 和 <code>after_trading_end</code>。实盘只会在新处理的 bar 进入新日历日期时调用 <code>before_trading_start</code>；当前实盘运行时不会调用 <code>after_trading_end</code>。实盘关键收盘逻辑应放在 <code>handle_data</code> 或定时任务中。
 
 实盘定时任务按用户配置的时区解释。如果用户没有设置时区，则依次回退到服务器 <code>TZ</code> 和 UTC。应明确设置用户时区，并按交易所交易时段验证调度。回测时间来自行情数据时钟，依赖精确盘中时间前必须确认回测与实盘时区一致。
+
+实盘定时任务使用独立时钟，即使没有新 K 线也能使用最新已确认的数据执行；回测不会为日线等低频数据虚构盘中 K 线。全新会话不会补执行此前的计划；恢复已有会话时，只在计划时间后的五分钟内补执行，包含跨午夜的情况，过期计划跳过。即使未开启 <code>PERSIST_RUNTIME_STATE</code>，也会保存定时执行游标。自动生成的订单编号按计划发生时间和回调区分，组合调仓批次按计划发生时间区分，不再共用日 K 线时间；用户自定义客户端订单编号保持原有语义。夏令时切换中，不存在的本地时间顺延至首个有效时间，重复时间使用第二次出现。回调失败时丢弃本次求值中未提交的订单，不推进定时游标；用户状态的修改不会自动回滚。
 
 ---
 
@@ -386,7 +394,7 @@ def initialize(context):
 
 因此，“收盘确认、下一开盘成交”是默认的无未来执行模型。不要用负 shift 或未来行把成交提前。
 
-实盘会对每根已收盘 bar 只处理一次，并在当前会话存活期间保留 <code>g</code> 状态。重复收到同一根 bar 不应重复触发策略。跨重启状态需要显式开启，见第 9 节。
+实盘会对每根已收盘 bar 只处理一次，并在当前会话存活期间保留 <code>g</code> 状态。重复收到同一根 bar 不应重复触发策略。组合策略的 K 线游标与定时游标一样，独立于用户状态保存，恢复会话时不会再次调仓同一根 K 线。用户 <code>g</code> 状态仍需显式开启，见第 9 节。如果检查点早于订单入队，数据库批次保护仍会阻止重复提交；中断时未入队的部分需要核查，不重放历史订单。
 
 ### 已完成 K 线与实时价格的边界
 
@@ -777,6 +785,10 @@ def handle_data(context, data):
 
 实盘使用独立价格时钟检查同样的保护语义，不必等待下一根策略 bar。保护状态会保存并可在会话重启后恢复。
 
+券商股票实盘的价格保护和交易回调只在交易所常规交易时段求值，包含节假日、夏令时、提前收盘和午休规则。盘外报价不会锁定运行时止盈止损；开盘后按最新价格与持仓重新判断。尚未提交的订单不能跨收盘或午休补发，会在本地失效。券商已经接受的订单、原生保护单和提交结果未知的订单仍继续对账。本规则不改变加密货币交易。
+
+股票实盘报价必须携带行情源的原始时间，属于当前连续交易时段，且不晚于当前时间、距当前不超过 `EQUITY_QUOTE_MAX_AGE_MINUTES`。在“系统设置 → 实盘交易 → 报价最大允许延迟（分钟）”中设置，范围为 1–60 的整数，默认 16 分钟；保存后需重启交易及策略运行 Worker。默认值允许使用 15 分钟延迟行情，但延迟价格可能导致本地止盈止损触发滞后，并与实际成交价不同。股票接收缓存使用相同有效期，命中缓存不会刷新行情源时间。缺少时间、过期或上一交易时段的报价不参与自动止盈止损和日线调仓，待有效报价恢复后重新判断。正常休市不因此标记为行情异常；回测、加密货币和仅通知模式的规则不变。
+
 ---
 
 ## 14. 杠杆和做空
@@ -785,7 +797,7 @@ def handle_data(context, data):
 
 ~~~python
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.allow_leverage(max_leverage=5)
@@ -823,7 +835,7 @@ Maintains independent long and short swap legs in exchange hedge mode.
 
 
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.set_warmup(60)
@@ -1062,7 +1074,9 @@ def rebalance(context, data):
 | 交易所股票永续 | Binance、OKX、Bitget、Bybit、Gate | <code>stock_perpetual / swap / swap</code>；属于衍生品，遵守 Crypto swap 方向和杠杆规则，必须使用准确原生合约 |
 | Binance bStocks | Binance | <code>tokenized_equity / spot / spot</code>；必须使用目录中的准确交易对（如 <code>NVDAB/USDT</code>），按普通现货下单且不可使用杠杆 |
 | 未验证交易所股票 | HTX | 在权威产品元数据和执行 API family 验证完成前拒绝 |
-| USStock | Alpaca、IBKR | 当前券商策略按 long-only |
+| USStock | Alpaca、IBKR、Tiger、Webull、方德 | 当前券商策略按 long-only |
+| HKStock | Tiger、方德 | 仅做多 |
+| Futures | 无 | 自动策略下单暂未开放；方德仅支持手动交易 |
 | 其他可解析市场 | 暂无 | 可回测或有数据不等于支持实盘 |
 
 混合市场 live 不支持，其他市场不能强行用不匹配的凭证部署。一个实盘资金分配还必须保持兼容的计价/结算币种和 API family；例如不能因为底层都是港股公司，就把 HKD Gate 直接股票和 USDT 股票永续放进同一资金池。
