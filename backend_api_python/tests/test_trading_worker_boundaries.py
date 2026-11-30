@@ -370,6 +370,31 @@ def test_delayed_stop_command_cannot_stop_a_later_start(monkeypatch):
     assert repository.completed[0][1]["status"] == "skipped"
 
 
+@pytest.mark.parametrize(("status", "key", "error", "failed"), [
+    ("stopped", "position-management:start:55", "fixture start failed", True),
+    ("stopped", "position-management:start:55", "", False),
+    ("running", "position-management:start:55", "fixture start failed", False),
+    ("stopped", "manual-start", "fixture start failed", False),
+])
+def test_reclaimed_manager_start_preserves_terminal_failure(monkeypatch, status, key, error, failed):
+    repository = FakeRepository()
+    executor = FakeExecutor()
+    worker = TradingWorker(executor, repository)
+    monkeypatch.setattr(repository, "runtime_request", lambda _: {"status": status, "desired_runtime_epoch": 2})
+    command = replace(_command("start"), idempotency_key=key, error_message=error,
+                      payload={"requested_runtime_epoch": 1})
+
+    worker._execute(command)
+
+    assert not executor.running_strategies and not executor.stopped
+    if failed:
+        assert repository.failed == [(command.id, error, None)]
+        assert not repository.completed
+    else:
+        assert not repository.failed
+        assert repository.completed == [(command.id, {"status": "skipped", "reason": "desired_state_changed"})]
+
+
 def test_resumed_restart_does_not_stop_the_new_runtime_again(monkeypatch):
     from dataclasses import replace
 

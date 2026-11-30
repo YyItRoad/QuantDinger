@@ -226,7 +226,14 @@ class TradingWorker:
                 request = self.repository.runtime_request(command.strategy_id)
                 if int(request.get("desired_runtime_epoch") or 0) != expected_epoch:
                     if self._lease_heartbeat.command_valid(command.id):
-                        self.repository.complete(command.id, result={"status": "skipped", "reason": "desired_state_changed"})
+                        # A failed initial manager start can stop its own generation.
+                        # Preserve the recorded error when that same command is reclaimed.
+                        if (command.command_type == "start" and command.error_message
+                                and request.get("status") == "stopped"
+                                and command.idempotency_key == f"position-management:start:{command.strategy_id}"):
+                            self.repository.fail(command.id, command.error_message)
+                        else:
+                            self.repository.complete(command.id, result={"status": "skipped", "reason": "desired_state_changed"})
                     return
             if command.command_type == "start":
                 result = self._start(command.strategy_id)
