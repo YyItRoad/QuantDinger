@@ -370,17 +370,18 @@ def test_delayed_stop_command_cannot_stop_a_later_start(monkeypatch):
     assert repository.completed[0][1]["status"] == "skipped"
 
 
-@pytest.mark.parametrize(("status", "key", "error", "failed"), [
-    ("stopped", "position-management:start:55", "fixture start failed", True),
-    ("stopped", "position-management:start:55", "", False),
-    ("running", "position-management:start:55", "fixture start failed", False),
-    ("stopped", "manual-start", "fixture start failed", False),
+@pytest.mark.parametrize(("status", "epoch", "key", "error", "failed"), [
+    ("stopped", 1, "position-management:start:55", "fixture start failed", True),
+    ("stopped", 2, "position-management:start:55", "fixture start failed", True),
+    ("stopped", 2, "position-management:start:55", "", False),
+    ("running", 2, "position-management:start:55", "fixture start failed", False),
+    ("stopped", 2, "manual-start", "fixture start failed", False),
 ])
-def test_reclaimed_manager_start_preserves_terminal_failure(monkeypatch, status, key, error, failed):
+def test_reclaimed_manager_start_preserves_terminal_failure(monkeypatch, status, epoch, key, error, failed):
     repository = FakeRepository()
     executor = FakeExecutor()
     worker = TradingWorker(executor, repository)
-    monkeypatch.setattr(repository, "runtime_request", lambda _: {"status": status, "desired_runtime_epoch": 2})
+    monkeypatch.setattr(repository, "runtime_request", lambda _: {"status": status, "desired_runtime_epoch": epoch})
     command = replace(_command("start"), idempotency_key=key, error_message=error,
                       payload={"requested_runtime_epoch": 1})
 
