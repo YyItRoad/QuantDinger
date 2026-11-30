@@ -286,6 +286,7 @@ class IsolatedStrategyV2LiveSession:
         initial_capital: float,
         params: Mapping[str, Any] | None = None,
         deployment_risk: Mapping[str, Any] | None = None,
+        position_management: Mapping[str, Any] | None = None,
         universe_members: list[str] | None = None,
         schedule_timezone: str = "UTC",
         program: CompiledStrategyV2 | None = None,
@@ -295,6 +296,7 @@ class IsolatedStrategyV2LiveSession:
         self.program = program or inspect_strategy_v2(code)
         self._timeout = live_sandbox_timeout_seconds() if timeout is None else max(1.0, float(timeout))
         self.context = _IsolatedContextProxy(self)
+        management = position_management or {}
         self._process = _JsonSandboxProcess({
             "op": "init_live",
             "code": str(code or ""),
@@ -303,6 +305,7 @@ class IsolatedStrategyV2LiveSession:
             "initial_capital": float(initial_capital),
             "params": dict(params or {}),
             "deployment_risk": dict(deployment_risk or {}),
+            "position_management": {key: management[key] for key in ("enabled", "timeframe") if key in management},
             "universe_members": list(universe_members or ()),
             "schedule_timezone": str(schedule_timezone or "UTC"),
             "max_memory_mb": int(max_memory_mb),
