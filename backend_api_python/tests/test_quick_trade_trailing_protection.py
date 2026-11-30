@@ -123,6 +123,7 @@ def test_place_order_parses_and_attaches_trailing_stop(monkeypatch):
             "amount": 5000.0,
             "leverage": 5,
             "market_type": "swap",
+            "entry_reason": "Trailing protection regression fixture",
             "trailing_stop_pct": 0.015,
             "trailing_activation_pct": 0.03,
         }

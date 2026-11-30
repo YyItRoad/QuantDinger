@@ -76,6 +76,7 @@ def test_quick_trade_protection_errors_return_only_public_codes(monkeypatch, bou
         g.user_id = 1
         response, status = inspect.unwrap(quick_trade.place_order)(dict(
             credential_id=1, symbol="BTC/USDT", side="buy", amount=100, market_type="swap",
+            entry_reason="Protection validation fixture",
         ))
     assert status == 400
     assert response.json == {"code": 0, "msg": expected}
@@ -109,7 +110,7 @@ def test_impossible_short_activation_rejected_before_entry(monkeypatch, exchange
         g.user_id = 1
         response, status = inspect.unwrap(quick_trade.place_order)(dict(
             credential_id=1, symbol="BTC/USDT", side="sell", amount=100, market_type="swap",
-            trailing_stop_pct=0.02, trailing_activation_pct=activation,
+            trailing_stop_pct=0.02, trailing_activation_pct=activation, entry_reason="Protection validation fixture",
         ))
     assert status == 400
     assert response.json["msg"] == "quickTrade.protection.invalidParameters"
@@ -301,7 +302,12 @@ def test_agent_live_order_retains_protection_for_deferred_fills(monkeypatch, fil
     monkeypatch.setattr("app.services.live_trading.execution.place_order_from_signal", lambda **k: SimpleNamespace(exchange_order_id="entry", filled=filled, avg_price=100 if filled else 0, raw={}))
     monkeypatch.setattr(orders, "enrich_fill", lambda *a, **k: {})
     def record(**kwargs):
-        captured["initial"] = deepcopy(kwargs["raw_result"]["_quick_trade"])
+        if kwargs.get("record_id") is None:
+            assert kwargs["entry_reason"] == "Trailing protection regression fixture"
+            assert kwargs["status"] == "pending"
+        else:
+            assert kwargs["record_id"] == 1
+            captured["initial"] = deepcopy(kwargs["raw_result"]["_quick_trade"])
         return 1
     monkeypatch.setattr(quick_trade, "_record_quick_trade", record)
     monkeypatch.setattr(protection_journal, "save_protection_metadata", lambda trade_id, meta: captured.update(final=deepcopy(meta)))
@@ -310,6 +316,7 @@ def test_agent_live_order_retains_protection_for_deferred_fills(monkeypatch, fil
     result = agent._place_live_order(body=dict(
         credential_id=1, market="Crypto", symbol="BTC/USDT", side="buy", qty=0.1,
         market_type="swap", trailing_stop_pct=0.02, trailing_activation_pct=0.05,
+        entry_reason="Trailing protection regression fixture",
     ), user_id=1)
     assert result["protection_status"] == expected
     assert captured["initial"]["protection_status"] == ("dispatching" if filled else "pending_fill")

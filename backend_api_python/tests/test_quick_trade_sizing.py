@@ -90,7 +90,10 @@ def order_route(monkeypatch):
     monkeypatch.setattr(spot_sizing, "fetch_spot_last_price", lambda *a, **k: 60000)
 
     def request(**overrides):
-        body = dict(credential_id=9, symbol="BTC/USDT", side="buy", market_type="swap", amount=1000, leverage=5)
+        body = dict(
+            credential_id=9, symbol="BTC/USDT", side="buy", market_type="swap", amount=1000, leverage=5,
+            entry_reason="Sizing regression fixture",
+        )
         body.update(overrides)
         app = Flask(__name__)
         with app.test_request_context():
