@@ -22,8 +22,8 @@ from app.services.quick_trade.orders import quick_order_status, submit_market_cl
 from app.services.settings.capabilities import is_live_trading_enabled
 from app.services.strategy_command_repository import lock_strategy_command
 from app.trade_discipline.adoption_failure import (
-    UNATTENDED_START_FAILURE, failed_start, has_exit_order_conflict, read_failed_start,
-    stopped_registration, unchanged_since_failure,
+    UNATTENDED_PARAMETER_FAILURE, UNATTENDED_START_FAILURE, failed_start, has_exit_order_conflict,
+    parameter_failure_is_due, read_failed_start, read_parameter_failure, stopped_registration, unchanged_since_failure,
 )
 from app.trade_discipline.observation import _next_hour, _observe_position
 from app.utils.db import get_db_connection
@@ -66,9 +66,10 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
     reason = position.get("reason")
     manual = position.get("manual_opening") is True
     start_failure = position.get("start_failure") if reason == UNATTENDED_START_FAILURE else None
+    parameter_failure = position.get("parameter_failure") if reason == UNATTENDED_PARAMETER_FAILURE else None
     management = "registered" if start_failure else "unregistered"
     if (not manual or position.get("outcome") != "proposed_exit"
-            or (not start_failure and reason not in {"no_plan", "ema25_direction_blocked"})
+            or (not start_failure and not parameter_failure and reason not in {"no_plan", "ema25_direction_blocked"})
             or position.get("management_status") != management
             or position.get("evidence_status") != "reconciled"
             or not position.get("opening_fill_id") or not position.get("last_fill_id")):
@@ -78,13 +79,20 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
 
     plan_checks = position.get("plan_checks") or []
     expected_plan = "matched" if reason == "ema25_direction_blocked" else "no_plan"
-    if not start_failure and (not plan_checks or any(plan["status"] != expected_plan or not plan.get("submitted_at") for plan in plan_checks)):
+    if not start_failure and not parameter_failure and (
+            not plan_checks or any(plan["status"] != expected_plan or not plan.get("submitted_at") for plan in plan_checks)):
         return {"status": "deferred", "reason": "plan_evidence_unavailable"}
     if start_failure:
         registration = stopped_registration(position)
         if (not registration or registration["strategy_id"] != start_failure["strategy_id"]
                 or read_failed_start(user_id, registration["strategy_id"], observed_at) != start_failure):
             return {"status": "deferred", "reason": "adoption_failure_changed"}
+    # 参数失败尚无管理实例。登记前重读原专用通知，核对跨轮及原仓位快照，
+    # 与已有管理实例的启动失败分支使用各自的失败凭据。
+    if parameter_failure and (
+            read_parameter_failure(user_id, credential_id, position) != parameter_failure
+            or not parameter_failure_is_due(parameter_failure, position, observed_at)):
+        return {"status": "deferred", "reason": "adoption_failure_changed"}
     side, instrument = position["side"], position["instrument"]
     # 退出使用回放已经确认的产品。登记前核对币对仍对应相同的原生交易所合约。
     product = position.get("product") or {}
@@ -105,6 +113,8 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
     meta["entry_client_ids"] = position.get("entry_client_ids", {})
     if start_failure:
         meta["start_failure"] = start_failure
+    if parameter_failure:
+        meta["parameter_failure"] = parameter_failure
     meta.update(key=key, cap=str(cap), manual_opening=manual, reason=reason, expires_at=int(_next_hour(observed_at).timestamp()),
                 entry_order_times={str(plan["order_id"]): plan["submitted_at"] for plan in plan_checks})
     payload = {"_discipline_exit": meta, "_quick_trade": {"is_close": True, "close_side": side}}
@@ -237,6 +247,12 @@ def _fresh_cap(row, meta, side, now, lookback_hours):
     if (current["outcome"] != "proposed_exit" or (manual and current.get("reason") != meta.get("reason"))
             or any(current[name] != meta[name] for name in ("opening_fill_id", "opened_at"))):
         return None
+    if meta.get("reason") == UNATTENDED_PARAMETER_FAILURE:
+        # 人工减仓等修改也视为介入，参数失败的退出范围要求完整保留原尾笔和数量。
+        failure = meta.get("parameter_failure")
+        if (read_parameter_failure(row["user_id"], row["credential_id"], current) != failure
+                or not parameter_failure_is_due(failure, current, now)):
+            return None
     book = [event for event in evidence["events"] if event["book"] in {"both", side}]
     observed_index = next((index for index, event in enumerate(book)
                            if event["fill_id"] == meta["last_fill_id"]), None)
@@ -378,18 +394,20 @@ def _process_exit(row, *, exit_from, lookback_hours, still_active):
             if not 0 < quantity <= cap or client.get_dual_side_position() is None:
                 return
             failed_start_exit = meta.get("reason") == UNATTENDED_START_FAILURE
-            if failed_start_exit:
+            failed_adoption_exit = failed_start_exit or meta.get("reason") == UNATTENDED_PARAMETER_FAILURE
+            if failed_adoption_exit:
                 from app.trade_discipline.adoption import _read_orders, adoption_identity, adoption_settings_from_env
 
                 settings = adoption_settings_from_env()
+                failure = meta["start_failure"] if failed_start_exit else meta["parameter_failure"]
                 if (not settings or side not in settings["templates"] or datetime.fromisoformat(meta["opened_at"]) < settings["from"]
-                        or adoption_identity(credential_id, meta["instrument"], side, meta["opening_fill_id"]) != meta["start_failure"]["adoption_key"]
-                        or has_exit_order_conflict(user_id, meta["start_failure"], side, _read_orders(client, meta["instrument"]))):
-                    audit("exit_deferred", **context, reason="start_failure_scope_or_orders_changed")
+                        or (failed_start_exit and adoption_identity(credential_id, meta["instrument"], side, meta["opening_fill_id"]) != failure["adoption_key"])
+                        or has_exit_order_conflict(user_id, failure, side, _read_orders(client, meta["instrument"]))):
+                    audit("exit_deferred", **context, reason="adoption_failure_scope_or_orders_changed")
                     return
             def authorized():
                 return (still_active() and is_live_trading_enabled() and exit_start_from_env() is not None
-                        and (not failed_start_exit or adoption_settings_from_env() is not None)
+                        and (not failed_adoption_exit or adoption_settings_from_env() is not None)
                         and datetime.now(timezone.utc).timestamp() < meta["expires_at"])
 
             if not authorized():

@@ -119,9 +119,9 @@ def assess_manual_opening(inventory, position, events, report, observed_at, look
     # 被修改、撤销或行情变化再次改变开仓结论。已有历史请求缺少判定时继续走旧核对。
     exit_decision = inventory.get("discipline_exit")
     if inventory.get("exit_recheck") and exit_decision:
-        from app.trade_discipline.adoption_failure import UNATTENDED_START_FAILURE
+        from app.trade_discipline.adoption_failure import UNATTENDED_PARAMETER_FAILURE, UNATTENDED_START_FAILURE
 
-        if (exit_decision.get("reason") not in {"no_plan", "ema25_direction_blocked", UNATTENDED_START_FAILURE}
+        if (exit_decision.get("reason") not in {"no_plan", "ema25_direction_blocked", UNATTENDED_START_FAILURE, UNATTENDED_PARAMETER_FAILURE}
                 or exit_decision.get("opening_fill_id") != report["opening_fill_id"]
                 or exit_decision.get("opened_at") != report["opened_at"]):
             return dict(report, outcome="needs_review", reason="exit_decision_identity_changed")
@@ -220,12 +220,13 @@ def apply_poll_window(report, position, now, *, adoption=None, adoption_config_e
           plan_version_id=(previous or plan)["version_id"])
 
 
+class InvalidPlanParameters(ValueError):
+    """模型已返回内容，但内容无法作为接管参数。"""
+
+
 def load_plan_parameters(user_id, approved_plan, template, direction):
     from app.services.llm import LLMService
-    from app.services.strategy_v2.position_management_timeframe import (
-        SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES,
-        normalize_position_management_timeframe,
-    )
+    from app.services.strategy_v2.position_management_timeframe import SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES
 
     repo = PlanRepository()
     with repo.transaction() as cur:
@@ -243,6 +244,17 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
         {"role": "user", "content": json.dumps(dict(fields, supported_timeframes=sorted(SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES)),
                                                ensure_ascii=False)},
     ], temperature=0, timeout_seconds=10, use_fallback=False, try_alternative_providers=False)
+    # 只把已返回内容的校验错误定为参数失败。计划查库与模型调用在此边界之外，
+    # 任何调用异常（即使也是 ValueError）都只通知复核，不能作为退出证据。
+    try:
+        return _validate_plan_response(response, fields, template)
+    except (ValueError, TypeError) as exc:
+        raise InvalidPlanParameters(str(exc)) from exc
+
+
+def _validate_plan_response(response, fields, template):
+    from app.services.strategy_v2.position_management_timeframe import normalize_position_management_timeframe
+
     output = json.loads(response)
     required = {"timeframe", "timeframe_evidence", "entry_reason", "reason_evidence", "fixed_stop_price"}
     if not isinstance(output, dict) or not required <= set(output) <= required | {"stop_evidence"}:
