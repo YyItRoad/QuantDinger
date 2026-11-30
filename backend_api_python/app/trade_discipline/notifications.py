@@ -154,8 +154,10 @@ def notify_observation(report, position):
     if outcome == "waiting_for_next_poll":
         record_notice(**common, **facts, event_key=f"{key}:passed", kind="opening_passed")
     elif outcome == "opening_passed":
-        details = dict(facts, reason="adoption_not_configured")
-        record_notice(**common, **details, event_key=f"{key}:adoption-not-configured", kind="needs_review")
+        # 纪律通过并不代表已接管。按实际阻断原因通知并去重，兼容旧报告缺少原因。
+        reason = position.get("reason") or "adoption_not_configured"
+        details = dict(facts, reason=reason)
+        record_notice(**common, **details, event_key=f"{key}:adoption:{reason}", kind="needs_review")
     elif outcome in {"notify_only", "needs_review"}:
         # 身份尚未核对出的仓位按日、品种及原因去重，防止小时轮询刷屏。
         suffix = "" if position.get("opening_fill_id") else datetime.now(timezone.utc).date().isoformat()

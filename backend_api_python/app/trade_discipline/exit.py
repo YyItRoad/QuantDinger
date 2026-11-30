@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlsplit
@@ -19,6 +20,11 @@ from app.services.live_trading.symbols import to_binance_futures_symbol
 from app.services.quick_trade.history import record_quick_trade
 from app.services.quick_trade.orders import quick_order_status, submit_market_close
 from app.services.settings.capabilities import is_live_trading_enabled
+from app.services.strategy_command_repository import lock_strategy_command
+from app.trade_discipline.adoption_failure import (
+    UNATTENDED_START_FAILURE, failed_start, has_exit_order_conflict, read_failed_start,
+    stopped_registration, unchanged_since_failure,
+)
 from app.trade_discipline.observation import _next_hour, _observe_position
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
@@ -59,8 +65,11 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
     # 只有手动归属、未管理、成交可核对且明确违规的仓位才允许登记退出请求。
     reason = position.get("reason")
     manual = position.get("manual_opening") is True
-    if (not manual or position.get("outcome") != "proposed_exit" or reason not in {"no_plan", "ema25_direction_blocked"}
-            or position.get("management_status") != "unregistered"
+    start_failure = position.get("start_failure") if reason == UNATTENDED_START_FAILURE else None
+    management = "registered" if start_failure else "unregistered"
+    if (not manual or position.get("outcome") != "proposed_exit"
+            or (not start_failure and reason not in {"no_plan", "ema25_direction_blocked"})
+            or position.get("management_status") != management
             or position.get("evidence_status") != "reconciled"
             or not position.get("opening_fill_id") or not position.get("last_fill_id")):
         return {"status": "deferred", "reason": "attribution_unconfirmed"}
@@ -69,8 +78,13 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
 
     plan_checks = position.get("plan_checks") or []
     expected_plan = "matched" if reason == "ema25_direction_blocked" else "no_plan"
-    if not plan_checks or any(plan["status"] != expected_plan or not plan.get("submitted_at") for plan in plan_checks):
+    if not start_failure and (not plan_checks or any(plan["status"] != expected_plan or not plan.get("submitted_at") for plan in plan_checks)):
         return {"status": "deferred", "reason": "plan_evidence_unavailable"}
+    if start_failure:
+        registration = stopped_registration(position)
+        if (not registration or registration["strategy_id"] != start_failure["strategy_id"]
+                or read_failed_start(user_id, registration["strategy_id"], observed_at) != start_failure):
+            return {"status": "deferred", "reason": "adoption_failure_changed"}
     side, instrument = position["side"], position["instrument"]
     # 退出使用回放已经确认的产品。登记前核对币对仍对应相同的原生交易所合约。
     product = position.get("product") or {}
@@ -89,6 +103,8 @@ def queue_observed_exit(*, user_id, credential_id, position, observed_at, exit_f
     meta = {name: position[name] for name in ("opened_at", "opening_fill_id", "last_fill_id", "instrument")}
     # 原开仓及加仓的完整客户端号码随现有请求 JSON 持久化，不新增字段或来源表。
     meta["entry_client_ids"] = position.get("entry_client_ids", {})
+    if start_failure:
+        meta["start_failure"] = start_failure
     meta.update(key=key, cap=str(cap), manual_opening=manual, reason=reason, expires_at=int(_next_hour(observed_at).timestamp()),
                 entry_order_times={str(plan["order_id"]): plan["submitted_at"] for plan in plan_checks})
     payload = {"_discipline_exit": meta, "_quick_trade": {"is_close": True, "close_side": side}}
@@ -159,16 +175,32 @@ def _has_unresolved_exit(row):
         return found
 
 
-def _update_request(row, payload, *, status, client_order_id=""):
+def _update_request(row, payload, *, status, client_order_id="", cursor=None):
     expires_at = payload["_discipline_exit"]["expires_at"]
-    return _write(
-        f"""UPDATE qd_quick_trades SET status = %s, raw_result = %s::jsonb, client_order_id = %s
+    sql = f"""UPDATE qd_quick_trades SET status = %s, raw_result = %s::jsonb, client_order_id = %s
             WHERE id = %s AND user_id = %s AND credential_id = %s AND status = %s AND {_SCOPE}
                 AND (raw_result->'_discipline_exit'->>'expires_at')::bigint = %s
-            RETURNING *""",
-        (status, json.dumps(payload), client_order_id or row["client_order_id"],
-         row["id"], row["user_id"], row["credential_id"], row["status"], expires_at),
-    )
+            RETURNING *"""
+    params = (status, json.dumps(payload), client_order_id or row["client_order_id"],
+              row["id"], row["user_id"], row["credential_id"], row["status"], expires_at)
+    if cursor is None:
+        return _write(sql, params)
+    cursor.execute(sql, params)
+    updated = cursor.fetchone()
+    return dict(updated) if updated else None
+
+
+def _claim_failed_start_exit(row, payload, client_order_id, now):
+    failure = payload["_discipline_exit"]["start_failure"]
+    # 与原启动命令入队共用事务锁。先入队的人工命令取消本次资格；先领取退出则通过
+    # 原快捷请求的 sent 状态阻止人工启动。事务提交后才访问交易所，不占用连接发单。
+    with get_db_connection() as db, closing(db.cursor()) as cur:
+        lock_strategy_command(cur, failure["strategy_id"])
+        if failed_start(cur, row["user_id"], failure["strategy_id"], now) != failure:
+            return None
+        tracked = _update_request(row, payload, status=_SENT, client_order_id=client_order_id, cursor=cur)
+        db.commit()
+        return tracked
 
 
 def _fresh_cap(row, meta, side, now, lookback_hours):
@@ -177,11 +209,22 @@ def _fresh_cap(row, meta, side, now, lookback_hours):
         return None
     matches = [position for position in inventory["positions"]
                if position["side"] == side and position.get("inst_id") == meta["instrument"]]
-    if len(matches) != 1 or matches[0]["management_status"] != "unregistered":
+    if len(matches) != 1:
+        return None
+    position = matches[0]
+    failure = meta.get("start_failure") if meta.get("reason") == UNATTENDED_START_FAILURE else None
+    if failure:
+        registration = stopped_registration(position)
+        if (not registration or registration["strategy_id"] != failure["strategy_id"]
+                or read_failed_start(row["user_id"], registration["strategy_id"], now) != failure):
+            return None
+        # 只有明确失败的原登记允许进入既有的手动开仓证据核对。实际管理状态不改写。
+        position = dict(position, management_status="unregistered")
+    elif meta.get("reason") == UNATTENDED_START_FAILURE or position["management_status"] != "unregistered":
         return None
     manual = meta.get("manual_opening") is True
     evidence = read_position_evidence(inventory, meta["instrument"], verify_current=True)
-    if evidence["status"] != "reconciled":
+    if evidence["status"] != "reconciled" or (failure and not unchanged_since_failure(evidence, side, failure)):
         return None
     # 只把已保存的下单时间回填给相同的交易所订单号，防止套用到新订单。
     order_times = meta["entry_order_times"]
@@ -189,7 +232,7 @@ def _fresh_cap(row, meta, side, now, lookback_hours):
     evidence = dict(evidence, events=[dict(event, submitted_at=order_times.get(str(event["order_id"])),
                                          client_order_id=client_ids.get(str(event["order_id"]), ""))
                                       for event in evidence["events"]])
-    current = _observe_position(dict(inventory, exit_recheck=True, discipline_exit=meta), matches[0], evidence,
+    current = _observe_position(dict(inventory, exit_recheck=True, discipline_exit=meta), position, evidence,
                                 now, lookback_hours, include_ema=False, manual_only=manual)
     if (current["outcome"] != "proposed_exit" or (manual and current.get("reason") != meta.get("reason"))
             or any(current[name] != meta[name] for name in ("opening_fill_id", "opened_at"))):
@@ -334,8 +377,19 @@ def _process_exit(row, *, exit_from, lookback_hours, still_active):
             quantity, _ = client._normalize_quantity(symbol=symbol, quantity=float(cap), for_market=True)
             if not 0 < quantity <= cap or client.get_dual_side_position() is None:
                 return
+            failed_start_exit = meta.get("reason") == UNATTENDED_START_FAILURE
+            if failed_start_exit:
+                from app.trade_discipline.adoption import _read_orders, adoption_identity, adoption_settings_from_env
+
+                settings = adoption_settings_from_env()
+                if (not settings or side not in settings["templates"] or datetime.fromisoformat(meta["opened_at"]) < settings["from"]
+                        or adoption_identity(credential_id, meta["instrument"], side, meta["opening_fill_id"]) != meta["start_failure"]["adoption_key"]
+                        or has_exit_order_conflict(user_id, meta["start_failure"], side, _read_orders(client, meta["instrument"]))):
+                    audit("exit_deferred", **context, reason="start_failure_scope_or_orders_changed")
+                    return
             def authorized():
                 return (still_active() and is_live_trading_enabled() and exit_start_from_env() is not None
+                        and (not failed_start_exit or adoption_settings_from_env() is not None)
                         and datetime.now(timezone.utc).timestamp() < meta["expires_at"])
 
             if not authorized():
@@ -347,7 +401,8 @@ def _process_exit(row, *, exit_from, lookback_hours, still_active):
             prefix = f"qde{attempt}_" if attempt else "qde"
             client_order_id = client._format_client_order_id(f"{prefix}{meta['key']}")
             meta.update(submitted_qty=str(quantity), checked_at=int(now.timestamp()), account_scope=account_scope)
-            tracked = _update_request(row, payload, status=_SENT, client_order_id=client_order_id)
+            tracked = (_claim_failed_start_exit(row, payload, client_order_id, now) if failed_start_exit
+                       else _update_request(row, payload, status=_SENT, client_order_id=client_order_id))
             if tracked and authorized():
                 audit("exit_submit", **context, client_order_id=client_order_id, quantity=quantity,
                       reason=meta.get("reason"))

@@ -72,6 +72,6 @@ def test_pending_pause_is_upgraded_to_pause_and_close(monkeypatch):
     )
 
     assert command.payload["close_positions"] is True
-    upgrade_sql, upgrade_params = connection.cursor_value.executions[2]
+    upgrade_sql, upgrade_params = connection.cursor_value.executions[-1]
     assert "SET payload_json" in upgrade_sql
     assert upgrade_params == ('{"close_positions": true}', 17)

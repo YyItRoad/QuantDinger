@@ -27,14 +27,32 @@ class AdoptionDeferred(ValueError):
     pass
 
 
-def _opening_order_pending(client, instrument):
+def _read_orders(client, instrument):
     try:
         orders = client.get_open_orders(symbol=instrument, strict=True) + client.get_open_algo_orders(symbol=instrument)
     except Exception as exc:
         raise AdoptionDeferred("open_orders_unavailable") from exc
+    if any(order.get("symbol") != instrument for order in orders):
+        raise AdoptionDeferred("open_orders_unavailable")
+    return orders
+
+
+def read_adoption_orders(user_id, credential_id, instrument):
+    config = resolve_exchange_config({"credential_id": credential_id}, user_id=user_id)
+    client = create_client(config, market_type="swap")
+    if not isinstance(client, BinanceFuturesClient):
+        raise AdoptionDeferred("open_orders_unavailable")
+    client.timeout_sec = min(client.timeout_sec, 6.0)
+    return _read_orders(client, instrument)
+
+
+def adoption_identity(credential_id, instrument, side, opening_fill):
+    return hashlib.sha256(f"{credential_id}|binance|swap|{instrument}|{side}|{opening_fill}".encode()).hexdigest()
+
+
+def _opening_order_pending(client, instrument):
+    orders = _read_orders(client, instrument)
     for order in orders:
-        if order.get("symbol") != instrument:
-            raise AdoptionDeferred("open_orders_unavailable")
         if order.get("reduceOnly") is True or order.get("closePosition") is True:
             continue
         if (order.get("positionSide"), order.get("side")) in {("LONG", "SELL"), ("SHORT", "BUY")}:
@@ -64,9 +82,7 @@ def adopt_observed_position(*, user_id, credential_id, position, now, settings, 
     if not opening_fill or not position.get("last_fill_id"):
         return {"status": "deferred", "reason": "position_evidence_unavailable"}
     # 同一账户、合约、方向和开仓成交生成同一个接管键，重复触发可找回原实例。
-    key = hashlib.sha256(
-        f"{credential_id}|binance|swap|{instrument}|{side}|{opening_fill}".encode()
-    ).hexdigest()
+    key = adoption_identity(credential_id, instrument, side, opening_fill)
     orders_checked = False
 
     # 创建实例前重新核对仓位、成交和未成交开仓单，避免接管已经变化的仓位。
@@ -108,21 +124,32 @@ def adopt_observed_position(*, user_id, credential_id, position, now, settings, 
 
     # 使用开仓判定通过时记录的计划版本生成并校验接管参数。
     params = template.get("params", {})
+    timeframe = template.get("timeframe")
+    entry_reason = ""
     if position.get("approved_plan"):
-        from app.trade_discipline.manual import load_plan_parameters
-
-        from app.trade_discipline.manual import audit
+        from app.trade_discipline.manual import audit, load_plan_parameters
 
         context = dict(user_id=user_id, credential_id=credential_id, instrument=instrument, side=side,
                        round_at=now, opening_fill_id=opening_fill,
                        plan_version_id=position["approved_plan"]["version_id"])
+        # 重启后如果实例已入库，保留原实例参数和启动结果；模型不可用也不影响回查。
+        # 新建竞争仍由整仓接管流程在原仓位锁内再查一次。
+        try:
+            existing = find_discipline_adoption(user_id=user_id, adoption_key=key)
+        except Exception as exc:
+            audit("adoption_lookup_failed", **context, error_type=type(exc).__name__)
+            return {"status": "needs_review", "reason": "adoption_failed", "adoption_key": key}
+        if existing:
+            return dict(existing, adoption_key=key)
         audit("adoption_parameter_start", **context)
         try:
-            params = load_plan_parameters(user_id, position["approved_plan"], template, side)
+            plan_settings = load_plan_parameters(user_id, position["approved_plan"], template, side)
+            params, timeframe = plan_settings["params"], plan_settings["timeframe"]
+            entry_reason = plan_settings["entry_reason"]
         except Exception as exc:
             audit("adoption_parameter_failed", **context, error_type=type(exc).__name__)
             return {"status": "needs_review", "reason": "plan_parameters_unavailable"}
-        audit("adoption_parameter_validated", **context, fixed_stop_price=params.get("fixed_stop_price"))
+        audit("adoption_parameter_validated", **context, timeframe=timeframe, fixed_stop_price=params.get("fixed_stop_price"))
     try:
         # 复用整仓接管，以既定模板版本创建管理实例。实际启动交给现有策略命令。
         result = create_managed_strategy(
@@ -132,7 +159,7 @@ def adopt_observed_position(*, user_id, credential_id, position, now, settings, 
             strategy_payload={
                 "sourceId": template["source_id"], "initialCapital": template["initial_capital"],
                 "name": f"Discipline {instrument} {side} {opening_fill}",
-                "params": params, "timeframe": template.get("timeframe"),
+                "params": params, "timeframe": timeframe, "entryReason": entry_reason,
                 "directionMode": f"{side}_only",
             },
             discipline_adoption_key=key,

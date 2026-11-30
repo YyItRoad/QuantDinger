@@ -187,9 +187,10 @@ def _next_hour(now):
 class HourlyDisciplineObserver:
     """Trigger at an hour boundary without holding up Scheduler lease renewal."""
 
-    def __init__(self, *, now, adoption=None, exit_from=None, **account):
+    def __init__(self, *, now, adoption=None, exit_from=None, adoption_config_error=None, **account):
         self._account = account
         self._adoption = adoption
+        self._adoption_config_error = adoption_config_error
         self._exit_from = exit_from
         self._next_run = _next_hour(now)
         self._stopped = Event()
@@ -256,7 +257,15 @@ class HourlyDisciplineObserver:
             for position in report["positions"]:
                 if self._stopped.is_set():
                     return
-                apply_poll_window(report, position, now, adoption=self._adoption)
+                if self._adoption is not None and self._exit_from is not None and position["outcome"] == "already_managed":
+                    from app.trade_discipline.adoption_failure import propose_start_failure_exit
+
+                    due = propose_start_failure_exit(user_id=report["user_id"], credential_id=report["credential_id"],
+                                                     position=position, now=now, adoption=self._adoption)
+                    if due:
+                        position.update(due)
+                apply_poll_window(report, position, now, adoption=self._adoption,
+                                  adoption_config_error=self._adoption_config_error)
                 audit("position_decision", user_id=report["user_id"], credential_id=report["credential_id"],
                       round_at=now, instrument=position.get("instrument") or position["symbol"],
                       side=position["side"], outcome=position["outcome"], reason=position.get("reason"),
@@ -333,13 +342,17 @@ def hourly_observer_from_env(now):
                     os.getenv("TRADE_DISCIPLINE_SYMBOLS", "").split(",") if symbol.strip())
     from app.trade_discipline.adoption import adoption_settings_from_env
 
+    adoption_config_error = None
     try:
         adoption = adoption_settings_from_env()
     except ValueError as exc:
         logger.error("Trade discipline auto adoption configuration invalid: %s", exc)
         adoption = None
+        # 仍禁用接管执行，但将配置异常传给已通过纪律的仓位，避免误报为未开启。
+        adoption_config_error = "adoption_configuration_invalid"
     from app.trade_discipline.exit import exit_start_from_env
 
     exit_from = exit_start_from_env()
     return HourlyDisciplineObserver(now=now, user_id=user_id, credential_id=credential_id,
-                                   lookback_hours=lookback_hours, symbols=symbols, adoption=adoption, exit_from=exit_from)
+                                   lookback_hours=lookback_hours, symbols=symbols, adoption=adoption, exit_from=exit_from,
+                                   adoption_config_error=adoption_config_error)

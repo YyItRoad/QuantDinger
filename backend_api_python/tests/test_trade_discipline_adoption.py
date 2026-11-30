@@ -300,7 +300,8 @@ def test_enabled_observer_hands_only_adoption_candidates_to_manager(monkeypatch,
         dict(_CANDIDATE, outcome="proposed_exit"), dict(_CANDIDATE, approved_plan={"plan_id": "p", "version_id": "v"}),
     ]}
     monkeypatch.setattr(observation, "observe_account", Mock(return_value=report))
-    monkeypatch.setattr("app.trade_discipline.manual.load_plan_parameters", Mock(return_value={}))
+    analysis = Mock(return_value={"timeframe": "4h", "entry_reason": "回踩支撑", "params": {"initial_atr_mult": 2.5}})
+    monkeypatch.setattr("app.trade_discipline.manual.load_plan_parameters", analysis)
 
     monkeypatch.setattr(position_management, "list_position_inventory_accounts",
                         Mock(return_value=[{"id": 7, "exchange_id": "binance"}]))
@@ -310,4 +311,11 @@ def test_enabled_observer_hands_only_adoption_candidates_to_manager(monkeypatch,
     assert "adoption" not in report["positions"][0]
     assert report["positions"][1]["adoption"]["strategy_id"] == 44
     assert report["positions"][1]["pending_entry_orders_checked"] is True
+    payload = runtime.service.create_strategy.call_args.args[0]
+    assert payload["positionManagement"]["timeframe"] == "4h"
+    assert payload["positionManagement"]["entry_reason"] == "回踩支撑"
+    assert "fixed_stop_price" not in payload["params"]
+    adopt(report["positions"][1])
+    analysis.assert_called_once()
+    runtime.service.create_strategy.assert_called_once()
     runtime.enqueue.assert_called_once()
