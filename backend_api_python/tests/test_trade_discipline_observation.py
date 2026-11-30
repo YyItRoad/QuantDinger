@@ -167,6 +167,36 @@ def test_observer_defaults_disabled(monkeypatch):
     assert observation.hourly_observer_from_env(at(11)) is None
 
 
+def test_invalid_adoption_configuration_reports_error_and_keeps_exit_active(monkeypatch):
+    from app.trade_discipline import adoption, exit, notifications
+
+    monkeypatch.setenv("TRADE_DISCIPLINE_OBSERVATION_ENABLED", "true")
+    monkeypatch.setenv("TRADE_DISCIPLINE_USER_ID", "3")
+    monkeypatch.setattr(adoption, "adoption_settings_from_env", Mock(side_effect=ValueError("fixture")))
+    monkeypatch.setattr(exit, "exit_start_from_env", Mock(return_value=at(9)))
+    adopter, queue, recorder = Mock(), Mock(return_value={"status": "queued", "request_id": 42}), Mock()
+    monkeypatch.setattr(adoption, "adopt_observed_position", adopter)
+    monkeypatch.setattr(exit, "queue_observed_exit", queue)
+    monkeypatch.setattr(notifications, "record_notice", recorder)
+    monkeypatch.setattr(notifications, "notify_management_start_failures", Mock())
+    passed = dict(symbol="BTC/USDT", instrument="BTCUSDT", side="long", size=1,
+                  outcome="opening_passed", opened_at=at(10).isoformat(), opening_fill_id="10")
+    violation = dict(passed, outcome="proposed_exit", reason="no_plan", opening_fill_id="11")
+    monkeypatch.setattr(observation, "observe_account", Mock(return_value={
+        "user_id": 3, "credential_id": 7, "inventory_status": "ok", "positions": [passed, violation],
+    }))
+
+    observer = observation.hourly_observer_from_env(at(11))
+    observer._observe(at(11), dict(user_id=3, credential_id=7, manual_only=True))
+
+    assert passed["reason"] == "adoption_configuration_invalid"
+    assert passed["outcome"] == "opening_passed"
+    adopter.assert_not_called()
+    assert queue.call_args.kwargs["position"] is violation
+    assert [call.kwargs["kind"] for call in recorder.call_args_list] == ["needs_review", "exit_queued"]
+    assert recorder.call_args_list[0].kwargs["reason"] == "adoption_configuration_invalid"
+
+
 def test_ema_unavailable_does_not_delay_confirmed_no_plan(monkeypatch, inventory_sources):
     _, _, market = stub_existing_reads(monkeypatch, inventory_sources)
     market.return_value = []

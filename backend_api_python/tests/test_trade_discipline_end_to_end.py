@@ -209,7 +209,9 @@ def test_discipline_loop_on_one_simulated_account(
     monkeypatch.setattr(PlanRepository, "discipline_opening_pass",
                         lambda self, cur, user_id, event_id: positions_passed.get((user_id, event_id)))
     monkeypatch.setattr(PlanRepository, "record_discipline_opening_pass", Mock(side_effect=record_pass))
-    monkeypatch.setattr(manual, "load_plan_parameters", Mock(return_value={"fixed_stop_price": 90}))
+    monkeypatch.setattr(manual, "load_plan_parameters", Mock(return_value={
+        "timeframe": "1h", "entry_reason": "计划中的回踩确认", "params": {"fixed_stop_price": 90},
+    }))
     observer = observation.hourly_observer_from_env(at("10:30"))
     first = tick(observer, "11:00")
     assert first["BTCUSDT"]["outcome"] == "waiting_for_next_poll"

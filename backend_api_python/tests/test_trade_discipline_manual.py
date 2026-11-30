@@ -109,6 +109,11 @@ def test_scheduler_reads_each_credential_and_continues_on_failure(monkeypatch):
     assert all(call.kwargs["manual_only"] for call in observe.call_args_list)
 
 
+PLAN_BASIS = {"decision_timeframe": "1h", "analysis_timeframe": "4h", "hypothesis": "反弹受阻"}
+MANAGEMENT_OUTPUT = {"timeframe": "1h", "timeframe_evidence": "1h", "entry_reason": "计划依据为反弹受阻",
+                     "reason_evidence": "反弹受阻"}
+
+
 @pytest.mark.parametrize("model_output, accepted", [
     ('{"fixed_stop_price":"90"}', True),
     ('{"fixed_stop_price":"89"}', False),
@@ -122,17 +127,22 @@ def test_llm_output_must_match_pinned_plan_stop(monkeypatch, model_output, accep
     monkeypatch.setattr(PlanRepository, "transaction", transaction)
     monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[
         {"id": "v2", "snapshot": {"direction": "long", "risk_inputs": {"stop_price": "80"}}},
-        {"id": "v1", "snapshot": {"direction": "long", "risk_inputs": {"stop_price": "90"}}},
+        {"id": "v1", "snapshot": dict(PLAN_BASIS, direction="long", risk_inputs={"stop_price": "90"})},
     ]))
-    llm = Mock(return_value=model_output)
+    llm = Mock(return_value=json.dumps(dict(MANAGEMENT_OUTPUT, **json.loads(model_output))))
     monkeypatch.setattr(LLMService, "call_llm_api", llm)
     args = (3, {"plan_id": "p", "version_id": "v1"}, {"params": {"x": 1}}, "long")
     if accepted:
-        assert manual.load_plan_parameters(*args) == {"fixed_stop_price": 90.0, "x": 1}
+        assert manual.load_plan_parameters(*args) == {
+            "timeframe": "1h", "entry_reason": MANAGEMENT_OUTPUT["entry_reason"],
+            "params": {"fixed_stop_price": 90.0, "x": 1},
+        }
     else:
         with pytest.raises(ValueError):
             manual.load_plan_parameters(*args)
-    assert json.loads(llm.call_args.args[0][1]["content"])["risk_inputs"]["stop_price"] == "90"
+    inputs = json.loads(llm.call_args.args[0][1]["content"])
+    assert inputs["risk_inputs"]["stop_price"] == "90"
+    assert (inputs["analysis_timeframe"], inputs["decision_timeframe"]) == ("4h", "1h")
 
 
 @pytest.mark.parametrize("quote, price, accepted", [
@@ -148,17 +158,69 @@ def test_llm_can_extract_stop_from_pinned_plan_text(monkeypatch, quote, price, a
 
     monkeypatch.setattr(PlanRepository, "transaction", transaction)
     monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[
-        {"id": "v1", "snapshot": {"direction": "long", "risk_inputs": {},
-                                 "invalidation": "跌破支撑退出，止损设在90。"}},
+        {"id": "v1", "snapshot": dict(PLAN_BASIS, direction="long", risk_inputs={},
+                                     invalidation="跌破支撑退出，止损设在90。")},
     ]))
-    llm = Mock(return_value=json.dumps({"fixed_stop_price": price, "stop_evidence": quote}))
+    llm = Mock(return_value=json.dumps(dict(MANAGEMENT_OUTPUT, fixed_stop_price=price, stop_evidence=quote)))
     monkeypatch.setattr(LLMService, "call_llm_api", llm)
     if accepted:
-        assert manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, "long") == {"fixed_stop_price": 90.0}
+        result = manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, "long")
+        assert result["params"] == {"fixed_stop_price": 90.0}
     else:
         with pytest.raises(ValueError):
             manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, "long")
     assert llm.call_args.args[0][0]["content"] == manual.PLAN_MANAGEMENT_PROMPT
+
+
+@pytest.mark.parametrize("risk_inputs, output, accepted", [
+    ({}, {"fixed_stop_price": None, "stop_evidence": None}, True),
+    ({"stop_price": "215"}, {"fixed_stop_price": None, "stop_evidence": None}, False),
+    ({}, {"fixed_stop_price": None, "stop_evidence": "止损价在 210 或 212"}, False),
+    ({}, {"fixed_stop_price": None}, False),
+    ({}, {}, False),
+])
+def test_only_explicitly_absent_fixed_stop_uses_atr_only(monkeypatch, risk_inputs, output, accepted):
+    @contextmanager
+    def transaction(self):
+        yield None
+
+    monkeypatch.setattr(PlanRepository, "transaction", transaction)
+    monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[
+        {"id": "v1", "snapshot": dict(PLAN_BASIS, direction="short", risk_inputs=risk_inputs,
+                                     invalidation="210.12 是研究观察位，不是实盘止损。")},
+    ]))
+    monkeypatch.setattr(LLMService, "call_llm_api", Mock(return_value=json.dumps(dict(MANAGEMENT_OUTPUT, **output))))
+    template = {"params": {"initial_atr_mult": 2.5, "fixed_stop_price": 220}}
+    args = (3, {"plan_id": "p", "version_id": "v1"}, template, "short")
+
+    if accepted:
+        assert manual.load_plan_parameters(*args) == {
+            "timeframe": "1h", "entry_reason": MANAGEMENT_OUTPUT["entry_reason"], "params": {"initial_atr_mult": 2.5},
+        }
+        assert template["params"]["fixed_stop_price"] == 220
+    else:
+        with pytest.raises(ValueError):
+            manual.load_plan_parameters(*args)
+
+
+@pytest.mark.parametrize("changes", [
+    {"timeframe": None}, {"timeframe": "5m"}, {"timeframe": "4h"}, {"timeframe_evidence": "凭空编造的依据"},
+    {"entry_reason": ""}, {"entry_reason": "长" * 501}, {"reason_evidence": "不在原计划里"},
+])
+def test_plan_rejects_unverified_period_or_reason(monkeypatch, changes):
+    @contextmanager
+    def transaction(self):
+        yield None
+
+    monkeypatch.setattr(PlanRepository, "transaction", transaction)
+    monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[
+        {"id": "v1", "snapshot": dict(PLAN_BASIS, direction="long", risk_inputs={})},
+    ]))
+    output = dict(MANAGEMENT_OUTPUT, fixed_stop_price=None, stop_evidence=None)
+    output.update(changes)
+    monkeypatch.setattr(LLMService, "call_llm_api", Mock(return_value=json.dumps(output)))
+    with pytest.raises(ValueError):
+        manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, "long")
 
 
 def test_saved_pass_does_not_rejudge_plan_or_count_same_round(monkeypatch, caplog):
@@ -200,5 +262,41 @@ def test_observation_without_auto_adoption_does_not_write_pass(monkeypatch):
     manual.apply_poll_window(INVENTORY, position, NOW)
 
     assert position["outcome"] == "opening_passed"
+    assert position["reason"] == "auto_adoption_disabled"
     assert "_opening_pass_event_id" not in position
     append.assert_not_called()
+
+
+@pytest.mark.parametrize("adoption,error,reason", [
+    (None, None, "auto_adoption_disabled"),
+    (None, "adoption_configuration_invalid", "adoption_configuration_invalid"),
+    ({"from": NOW, "templates": {"short": {}}}, None, "template_not_configured"),
+    ({"from": NOW + timedelta(seconds=1), "templates": {"long": {}}}, None,
+     "opened_before_adoption_enabled"),
+])
+def test_passed_opening_reports_actual_adoption_block_without_persistence(monkeypatch, adoption, error, reason):
+    from app.trade_discipline import notifications
+
+    transaction, recorder = Mock(), Mock()
+    monkeypatch.setattr(PlanRepository, "transaction", transaction)
+    monkeypatch.setattr(notifications, "record_notice", recorder)
+    position = dict(REPORT, outcome="opening_passed", _opening_pass_event_id="internal", size="0.5")
+
+    manual.apply_poll_window(INVENTORY, position, NOW, adoption=adoption, adoption_config_error=error)
+    notifications.notify_observation(INVENTORY, position)
+
+    assert position["outcome"] == "opening_passed"
+    assert position["reason"] == reason
+    assert "_opening_pass_event_id" not in position
+    transaction.assert_not_called()
+    assert recorder.call_args.kwargs["kind"] == "needs_review"
+    assert recorder.call_args.kwargs["reason"] == reason
+    assert recorder.call_args.kwargs["event_key"].endswith(f":adoption:{reason}")
+
+
+@pytest.mark.parametrize("outcome", ["proposed_exit", "already_managed", "notify_only", "needs_review"])
+def test_adoption_config_error_never_overrides_other_decisions(outcome):
+    position = dict(REPORT, outcome=outcome, reason="original-reason")
+    original = dict(position)
+    manual.apply_poll_window(INVENTORY, position, NOW, adoption_config_error="adoption_configuration_invalid")
+    assert position == original

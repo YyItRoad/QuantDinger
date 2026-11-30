@@ -12,6 +12,11 @@ from app.utils.db import get_db_connection
 
 TERMINAL_COMMAND_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
+
+def lock_strategy_command(cur, strategy_id: int) -> None:
+    """Serialize lifecycle enqueues with a discipline exit claim for the same strategy."""
+    cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (7413, int(strategy_id)))
+
 # The acknowledgement belongs to a run AND its current lease, not just a process.
 READY_RUNTIME_EXISTS_SQL = """
     EXISTS (
@@ -85,7 +90,23 @@ class StrategyCommandRepository:
         with get_db_connection() as db:
             cur = db.cursor()
             try:
-                cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (7413, int(strategy_id)))
+                lock_strategy_command(cur, strategy_id)
+                if command_type in {"start", "restart"} or (command_type == "stop" and (payload or {}).get("close_positions")):
+                    # 已领取的纪律退出可能正在发送或回查。先确认原请求结果，再允许
+                    # 同一接管实例启动或另外提交平仓。未领取的排队请求不阻碍人工介入。
+                    cur.execute("""SELECT user_id FROM qd_strategies_trading WHERE id=%s
+                        AND trading_config->'position_management'->>'discipline_adoption_key' IS NOT NULL""",
+                                (int(strategy_id),))
+                    discipline_owner = cur.fetchone()
+                    if discipline_owner:
+                        cur.execute("""SELECT 1 FROM qd_quick_trades
+                            WHERE user_id=%s AND source='trade_discipline' AND status='discipline_sent'
+                              AND raw_result->'_discipline_exit'->>'key' IS NOT NULL
+                              AND raw_result->'_discipline_exit'->>'reason'='adoption_start_failed_unattended'
+                              AND raw_result->'_discipline_exit'->'start_failure'->>'strategy_id'=%s
+                            LIMIT 1""", (discipline_owner["user_id"], str(strategy_id)))
+                        if cur.fetchone():
+                            raise RuntimeError("持仓纪律退出结果待确认，请稍后重试")
                 cur.execute(
                     """
                     SELECT * FROM qd_strategy_commands
