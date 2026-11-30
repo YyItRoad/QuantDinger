@@ -13,6 +13,7 @@ exercise the round trip without ever touching exchange credentials.
 from __future__ import annotations
 
 import os
+import math
 import time
 import uuid
 from typing import Any
@@ -38,6 +39,8 @@ _ORDER_FIELDS = {
     "market", "symbol", "side", "qty", "order_type", "limit_price",
     "credential_id", "market_type", "leverage", "margin_mode", "tp_price", "sl_price",
     "entry_reason",
+
+    "trailing_stop_pct", "trailing_activation_pct",
 }
 
 
@@ -279,6 +282,12 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
     if rejection:
         raise EntryDisciplineBlocked(rejection)
 
+    from app.services.quick_trade.protection_policy import validate_manual_protection
+    protection = validate_manual_protection(body, exchange_id=exchange_id, market_type=market_type)
+    tp_price, sl_price = protection["tp_price"], protection["sl_price"]
+    trailing_stop_pct = protection["trailing_stop_pct"]
+    trailing_activation_pct = protection["trailing_activation_pct"]
+
     client = create_exchange_client(exchange_config, market_type=market_type)
 
     if market_type == "swap":
@@ -299,7 +308,7 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
             user_id=user_id, credential_id=credential_id, exchange_id=exchange_id,
             symbol=symbol, side=side, order_type=order_type, amount=qty,
             price=limit_price_f, leverage=leverage, market_type=market_type,
-            tp_price=float(body.get("tp_price") or 0), sl_price=float(body.get("sl_price") or 0),
+            tp_price=tp_price, sl_price=sl_price,
             status="pending", exchange_order_id="", filled=0, avg_price=0, error_msg="",
             source="agent_mcp", raw_result={}, client_order_id=client_order_id, entry_reason=entry_reason,
         )
@@ -369,29 +378,7 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
                 fill_price=avg_fill,
             )
 
-    tp_price = float(body.get("tp_price") or body.get("tpPrice") or 0)
-    sl_price = float(body.get("sl_price") or body.get("slPrice") or 0)
-    protection_result = []
-    protection_error = ""
-    try:
-        protection_result = attach_quick_trade_protection(
-            client,
-            symbol=symbol,
-            side=side,
-            filled_qty=filled,
-            avg_price=avg_fill,
-            tp_price=tp_price,
-            sl_price=sl_price,
-            market_type=market_type,
-            exchange_config=exchange_config,
-            leverage=leverage,
-            margin_mode=margin_mode,
-            client_order_id=f"{client_order_id}p",
-        )
-    except Exception as protection_exc:
-        logger.warning("Live quick trade protection failed: %s", type(protection_exc).__name__)
-        protection_error = "Unable to attach exchange protection"
-
+    protection_status = ("dispatching" if filled > 0 and avg_fill > 0 else "pending_fill") if (tp_price > 0 or sl_price > 0 or trailing_stop_pct > 0) else "not_requested"
     status = quick_order_status(
         requested_qty=qty,
         filled_qty=filled,
@@ -402,9 +389,11 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
         "client_order_id": client_order_id,
         "requested_base_qty": qty,
         "exchange_status": exchange_status,
-        "native_protection": protection_result,
-        "native_protection_error": protection_error,
-        "protected_filled_qty": filled if protection_result else 0.0,
+        **protection,
+        "protection_status": protection_status,
+        "native_protection": [],
+        "native_protection_error": "",
+        "protected_filled_qty": filled if protection_status == "attached" else 0.0,
         "margin_mode": margin_mode,
         "fees_by_ccy": dict(enrich.get("fees_by_ccy") or {}),
         "fee_status": str(enrich.get("fee_status") or "pending"),
@@ -437,10 +426,19 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
         commission_ccy=commission_ccy,
         commission_quote=commission_quote,
     )
-    trade_id = trade_id or entry_record_id
+
+    from app.services.quick_trade.protection_submission import finish_recorded_protection
+    protection_status, protection_error = finish_recorded_protection(
+        trade_id, raw_record["_quick_trade"], client, submit=attach_quick_trade_protection,
+        symbol=symbol, side=side, filled_qty=filled, avg_price=avg_fill,
+        tp_price=tp_price, sl_price=sl_price, market_type=market_type,
+        exchange_config=exchange_config, leverage=leverage, margin_mode=margin_mode,
+        client_order_id=f"{client_order_id}p", trailing_stop_pct=trailing_stop_pct,
+        trailing_activation_pct=trailing_activation_pct,
+    )
 
     return {
-        "trade_id": trade_id,
+        "trade_id": trade_id or entry_record_id,
         "exchange_order_id": exchange_order_id,
         "market": market,
         "symbol": symbol,
@@ -451,7 +449,7 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
         "filled": filled,
         "avg_price": avg_fill,
         "status": status,
-        "protection_status": "failed" if protection_error else ("attached" if protection_result else "not_requested"),
+        "protection_status": protection_status,
         "protection_error": protection_error,
         "paper": False,
     }
@@ -480,7 +478,7 @@ def place_order():
         return error(400, "side must be 'buy' or 'sell'")
     try:
         qty_f = float(qty)
-        if qty_f <= 0:
+        if isinstance(qty, bool) or not math.isfinite(qty_f) or qty_f <= 0:
             raise ValueError
     except Exception:
         return error(400, "qty must be a positive number")
@@ -493,6 +491,13 @@ def place_order():
         except (TypeError, ValueError):
             return error(400, "limit_price is required for limit orders")
 
+    from app.services.quick_trade.protection_policy import protection_error_code, protection_values
+    try:
+        protection = protection_values(body)
+        if paper_only() and any(protection.values()):
+            return error(400, "quickTrade.protection.unsupported", http=400)
+    except ValueError as exc:
+        return error(400, protection_error_code(exc), http=400)
     body = dict(body)
     try:
         body["entry_reason"] = normalize_entry_reason(body.get("entry_reason", ""))
@@ -538,7 +543,10 @@ def place_order():
                 http=403,
             )
         try:
-            result = _place_live_order(body=body, user_id=current_user_id())
+            from app.services.quick_trade.order_safety import quick_trade_execution_key
+            from app.services.live_trading.execution_lock import trade_execution_lock
+            with trade_execution_lock(quick_trade_execution_key(body, user_id=current_user_id())):
+                result = _place_live_order(body=body, user_id=current_user_id())
         except EntryDisciplineBlocked as exc:
             from app.trade_discipline.entry_guard import BLOCKED
 

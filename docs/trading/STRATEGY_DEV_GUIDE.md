@@ -1,5 +1,7 @@
 # Strategy API V2 Development Guide
 
+> Forthright futures currently support manual trading only. Automated futures strategy execution is disabled; contract specification notes below are retained for future integration.
+
 > Applies to: the current executable QuantDinger strategy contract
 > Audience: first-time strategy authors, indicator-conversion users, and developers targeting both backtest and live execution
 
@@ -158,7 +160,11 @@ A valid response contains <code>valid: true</code> and the manifest. Verify the 
 
 The parser also normalizes selected aliases, such as <code>600519.XSHG</code> to <code>CNStock:600519.SH</code> and <code>BTCUSDT</code> to <code>BTC/USDT</code>.
 
-Broker-listed securities use <code>Market:Symbol</code> as their canonical strategy identity. Do not append a broker or listing venue such as <code>@NASDAQ</code>, <code>@NYSE</code>, <code>@HKEX</code>, or <code>@spot</code> to <code>USStock</code>, <code>HKStock</code>, <code>CNStock</code>, <code>Forex</code>, <code>Futures</code>, or <code>MOEX</code> identifiers. The runtime keeps broker and listing metadata separately for execution. Only exchange-routed <code>Crypto</code> identities carry an <code>@venue:market_type</code> suffix.
+Within an explicit Hong Kong stock context, numeric and HK-prefixed aliases are normalized to five digits plus <code>.HK</code>. Dynamic pool members use this same identity for data, strategy callbacks, deployment validation and execution; duplicate aliases retain their historical membership periods. Public pool source records are not rewritten. This normalization does not apply to Crypto-routed equity products or futures contracts.
+
+This applies to every HKStock universe: Hang Seng (<code>hk_hsi</code>), Hang Seng Tech (<code>hk_tech30</code>), China Enterprises (<code>hk_china_enterprises50</code>), Stock Connect (<code>hk_stock_connect</code>), ETFs (<code>hk_etf</code>), custom pools and watchlists. Pool and index references remain dynamic; use the canonical identifiers returned by <code>get_universe_stocks()</code> / <code>get_index_stocks(...)</code> unchanged for history, factors, positions and orders. Do not strip the prefix/suffix or replace point-in-time constituents with a fixed list. Normalization does not supply missing history or relax live-account eligibility and board-lot requirements. US share classes such as <code>USStock:BRK.B</code> remain unchanged. Catalog underlying metadata may retain <code>00700</code>; it must not replace an exchange product's execution identifier.
+
+Broker-listed securities use <code>Market:Symbol</code> as their canonical strategy identity. Do not append a broker or listing venue such as <code>@NASDAQ</code>, <code>@NYSE</code>, <code>@HKEX</code>, or <code>@spot</code> to <code>USStock</code>, <code>HKStock</code>, <code>CNStock</code>, <code>Forex</code>, <code>Futures</code>, or <code>MOEX</code> identifiers. The runtime keeps broker and listing metadata separately for execution. Ordinary Crypto strategy source uses the product-only suffix <code>@spot</code> or <code>@swap</code>; a live deployment obtains the execution venue from the selected account credential and resolves the matching product there. Use <code>@venue:market_type</code> only when intentionally pinning a venue route or preserving a venue-specific product returned by the catalog. Once present, that explicit venue is part of the data and execution identity and must not be silently changed.
 
 Production strategies should use the full market prefix. Crypto defaults to spot when no market type is present. Only swap instruments can permit contract leverage. Parsing a market name does not by itself guarantee data coverage or live-trading support; see the live venue matrix in Section 18.
 
@@ -363,12 +369,14 @@ Rules:
 
 - <code>weekday</code> is 1–7, with Monday as 1.
 - A monthday past the end of a month resolves to that month's last day.
-- On daily or lower-frequency bars, a specific intraday time does not create a nonexistent bar.
+- In backtests, a specific intraday time does not create a nonexistent daily or lower-frequency bar. Live schedules use a separate wall clock and can run without a new bar, using the latest confirmed data.
 - Prefer <code>callback(context, data)</code>; the runtime also adapts callbacks that accept only context.
 - A portfolio strategy with no registered schedules invokes <code>on_rebalance</code>.
 - Backtests invoke <code>before_trading_start</code> and <code>after_trading_end</code> on every event timestamp. Live sessions invoke <code>before_trading_start</code> only when a newly processed bar enters a new calendar date; the current live runtime does not invoke <code>after_trading_end</code>. Put live-critical close logic in <code>handle_data</code> or a schedule.
 
 Schedule time is interpreted in the live user's configured timezone. If no user timezone is available, the server <code>TZ</code> setting is used, then UTC. Set the user's timezone explicitly and test schedules against exchange sessions. Backtest timestamps follow the supplied market-data clock, so verify timezone alignment before relying on an exact intraday time.
+
+A fresh live session does not catch up earlier schedules. A restored session can process a missed occurrence within five minutes of its scheduled time, including across midnight; older occurrences are skipped. Schedule cursors are persisted even without <code>PERSIST_RUNTIME_STATE</code>. Generated order IDs are scoped to the scheduled occurrence and callback, and portfolio batches use the occurrence time rather than the bar time. User-provided client order IDs retain their existing semantics. During daylight-saving transitions, nonexistent local times move to the first valid time and ambiguous times use the second occurrence. A failed callback discards its evaluation's unsubmitted orders without advancing the schedule cursor; user-state mutations are not rolled back.
 
 ---
 
@@ -384,7 +392,7 @@ Backtests expose only point-in-time-visible data:
 
 This implements “confirm on close, fill at next open” without future leakage. Never use negative shifts or future rows to move execution earlier.
 
-Live sessions process each closed bar once and preserve <code>g</code> state while the session remains alive. Receiving the same bar twice should not duplicate strategy work. Cross-restart state is opt-in as described in Section 9.
+Live sessions process each closed bar once and preserve <code>g</code> state while the session remains alive. Receiving the same bar twice should not duplicate strategy work. Portfolio bar cursors, like schedule cursors, are checkpointed independently of user state so a restored session does not rebalance the same bar again. User <code>g</code> state remains opt-in as described in Section 9. If the checkpoint predates queueing, the durable batch guard still blocks repeat submission; interrupted, unqueued legs require review rather than historical replay.
 
 ### Closed bars versus real-time prices
 
@@ -775,6 +783,10 @@ Backtest behavior:
 
 Live execution checks the same protection semantics on an independent price clock instead of waiting for the next strategy bar. Protection state can be persisted and restored after a session restart.
 
+For live broker equities, this price clock and trading callbacks only evaluate during regular exchange sessions, including holidays, DST, early closes, and lunch breaks. Off-hours quotes do not latch runtime stop-loss/take-profit exits. At reopening, current prices and positions are evaluated again. Never-submitted orders cannot carry across a close or break; they expire locally instead of being replayed at the next open. Broker-accepted orders, native protection, and unknown submission outcomes continue reconciliation. Crypto execution is unchanged.
+
+Equity protection prices must carry the provider's observation time from the current regular-session segment, within `EQUITY_QUOTE_MAX_AGE_MINUTES` and not in the future. Configure this in System Settings → Live Trading: an integer from 1 to 60 minutes, default 16; restart trading/runtime workers after saving. The default accepts 15-minute delayed feeds, whose prices can delay local exits and differ from execution prices. Receipt-cache expiry uses the same equity window; cache hits never renew the provider timestamp. Missing, expired, out-of-session or untimed prices cannot trigger automatic exits; the runtime resumes when usable quotes return. An unchanged price is valid if its timestamp meets the policy. Daily equity rebalance checks use the same rule; historical bars, crypto and signal mode are unchanged.
+
 ---
 
 ## 14. Leverage and shorting
@@ -783,7 +795,7 @@ Only a static universe consisting entirely of Crypto swap instruments may declar
 
 ~~~python
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.allow_leverage(max_leverage=5)
@@ -821,7 +833,7 @@ Maintains independent long and short swap legs in exchange hedge mode.
 
 
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.set_warmup(60)
@@ -1060,7 +1072,9 @@ Current live-account boundaries:
 | Exchange equity perpetuals | Binance, OKX, Bitget, Bybit, Gate | <code>stock_perpetual / swap / swap</code>; derivative exposure, Crypto swap direction/leverage rules, and exact native contract required |
 | Binance bStocks | Binance | <code>tokenized_equity / spot / spot</code>; exact catalog symbol such as <code>NVDAB/USDT</code>, ordinary spot order semantics, and no leverage |
 | Unverified exchange equities | HTX | rejected until authoritative product metadata and an execution API family are verified |
-| USStock | Alpaca, IBKR | current broker policy is long-only |
+| USStock | Alpaca, IBKR, Tiger, Webull, Forthright | current broker policy is long-only |
+| HKStock | Tiger, Forthright | long-only |
+| Futures | none | automated strategy execution is disabled; Forthright manual trading only |
 | Other parsed markets | none | backtest/data availability does not imply live support |
 
 Mixed-market live deployment is unsupported. Other markets cannot be forced through a mismatched credential. A live allocation must also keep a compatible quote/settlement currency and API family; do not combine HKD Gate direct equities with USDT equity perpetuals merely because both refer to Hong Kong companies.

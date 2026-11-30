@@ -1,5 +1,6 @@
 """OpenAPI infrastructure tests."""
 import os
+from pathlib import Path
 
 import pytest
 import yaml
@@ -51,16 +52,34 @@ def test_openapi_shared_schemas(openapi_spec):
         assert name in schemas, f"missing shared schema {name}"
 
 
-def test_exported_operation_tags_are_declared(openapi_spec):
+def test_all_operation_tags_are_declared(openapi_spec):
+    from copy import deepcopy
+
     from app.openapi.register import enrich_spec
 
-    spec = enrich_spec(openapi_spec)
-    declared = {tag["name"] for tag in spec["tags"]}
-    for path, item in spec["paths"].items():
-        for method, operation in item.items():
-            if method not in {"get", "post", "put", "patch", "delete", "head", "options", "trace"}:
-                continue
-            assert set(operation.get("tags", [])) <= declared, f"undeclared tag: {method} {path}"
+    openapi_spec = enrich_spec(deepcopy(openapi_spec))
+    declared = {tag["name"] for tag in openapi_spec["tags"]}
+    methods = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+    for path, operations in openapi_spec["paths"].items():
+        for method, operation in operations.items():
+            if method in methods:
+                assert set(operation.get("tags", [])) <= declared, (method, path)
+    assert openapi_spec["paths"]["/api/forthright/unlock"]["post"]["tags"] == ["Forthright"]
+
+
+def test_author_published_query_contract_is_generated(openapi_spec):
+    operation = openapi_spec["paths"]["/api/community/author/published"]["get"]
+    parameters = {item["name"]: item for item in operation["parameters"]}
+    assert set(parameters) == {
+        "page", "page_size", "keyword", "asset_type", "review_status", "sort_by", "sort_order",
+    }
+    assert all(item["in"] == "query" for item in parameters.values())
+    assert parameters["page_size"]["schema"]["maximum"] == 50
+    assert parameters["asset_type"]["schema"]["enum"] == ["indicator", "script_template"]
+    assert parameters["review_status"]["schema"]["enum"] == ["approved", "pending", "rejected"]
+    assert parameters["sort_by"]["schema"]["default"] == "updated_at"
+    assert parameters["sort_order"]["schema"]["default"] == "desc"
+    assert "current author" in operation["description"]
 
 
 def test_export_script_writes_yaml(tmp_path):
@@ -84,3 +103,7 @@ def test_export_script_writes_yaml(tmp_path):
     assert loaded["openapi"].startswith("3.")
     assert "x-api-app-version" not in loaded.get("info", {})
     assert "/health" in loaded["paths"]
+    committed = Path(__file__).resolve().parents[2] / "docs" / "api" / "openapi.yaml"
+    assert out.read_text(encoding="utf-8") == committed.read_text(encoding="utf-8"), (
+        "Committed OpenAPI spec is stale; run python scripts/export_openapi.py"
+    )

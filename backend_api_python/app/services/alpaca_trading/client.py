@@ -17,6 +17,7 @@ from uuid import UUID
 import requests
 
 from app.utils.logger import get_logger
+from app.utils.broker_order_validation import order_number
 from app.services.alpaca_trading.symbols import parse_symbol
 
 logger = get_logger(__name__)
@@ -78,11 +79,11 @@ def _alpaca_error_status(message: str) -> Optional[int]:
 
 
 def _normalize_equity_price(value: Any) -> float:
-    price = Decimal(str(value or 0))
+    price = Decimal(str(order_number(value, allow_zero=True)))
     if price <= 0:
         return 0.0
     increment = Decimal("0.01") if price >= Decimal("1") else Decimal("0.0001")
-    return float(price.quantize(increment, rounding=ROUND_HALF_UP))
+    return order_number(price.quantize(increment, rounding=ROUND_HALF_UP))
 
 
 def _format_alpaca_error(err: Exception, *, context: str = "") -> str:
@@ -151,7 +152,7 @@ def _ensure_alpaca():
             from alpaca.trading.client import TradingClient
             from alpaca.trading.requests import (
                 MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
-                TakeProfitRequest, StopLossRequest,
+                TakeProfitRequest, StopLossRequest, GetOrderByIdRequest,
             )
             from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
             from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
@@ -163,6 +164,7 @@ def _ensure_alpaca():
                 "GetOrdersRequest": GetOrdersRequest,
                 "TakeProfitRequest": TakeProfitRequest,
                 "StopLossRequest": StopLossRequest,
+                "GetOrderByIdRequest": GetOrderByIdRequest,
                 "OrderSide": OrderSide,
                 "TimeInForce": TimeInForce,
                 "QueryOrderStatus": QueryOrderStatus,
@@ -296,6 +298,36 @@ class AlpacaClient:
     # ==================== Order Methods ====================
 
     @staticmethod
+    def _protection_snapshot(order: Any, take: float, stop: float) -> Dict[str, Any]:
+        expected = int(take > 0) + int(stop > 0)
+        if not expected:
+            return {}
+        legs = list(getattr(order, "legs", None) or [])
+        statuses = [_enum_value(getattr(leg, "status", "")).lower() for leg in legs]
+        confirmed = len(legs) == expected and all(
+            getattr(leg, "id", None) and status in {"new", "accepted", "held", "partially_filled", "filled"}
+            for leg, status in zip(legs, statuses)
+        )
+        rejected = any(status in {"rejected", "canceled", "cancelled", "expired"} for status in statuses)
+        return {
+            "protection_status": "attached" if confirmed else "failed" if rejected else "dispatching",
+            "protection_error": "" if confirmed else "quickTrade.protection.reviewRequired",
+            "protection_orders": [{"id": str(getattr(leg, "id", "") or ""), "status": status}
+                                  for leg, status in zip(legs, statuses)],
+        }
+
+    def _refresh_accepted_order(self, order: Any, *, protection: bool = False) -> Any:
+        try:
+            if protection:
+                options = _ensure_alpaca()["GetOrderByIdRequest"](nested=True)
+                return self._trading_client.get_order_by_id(order.id, filter=options)
+            return self._trading_client.get_order_by_id(order.id)
+        except Exception:
+            # A read failure must not turn a known accepted entry into a retryable failure.
+            logger.warning("Alpaca accepted order status requires reconciliation")
+            return order
+
+    @staticmethod
     def _order_commission_snapshot(order: Any) -> Dict[str, Any]:
         commission = _num(getattr(order, "commission", 0))
         if commission <= 0:
@@ -349,13 +381,16 @@ class AlpacaClient:
     ) -> OrderResult:
         """Place a market order. market_type: 'USStock' or 'crypto'."""
         try:
+            quantity = order_number(quantity, allow_zero=True)
+            requested_quantity = quantity
+            requested_notional = order_number(notional, allow_zero=True)
+            take_profit_price = order_number(take_profit_price, allow_zero=True)
+            stop_loss_price = order_number(stop_loss_price, allow_zero=True)
+            if (requested_quantity > 0) == (requested_notional > 0):
+                raise ValueError("Provide exactly one of quantity or notional")
             self._ensure_connected()
             modules = _ensure_alpaca()
             sym, asset_class = parse_symbol(symbol, market_hint=_market_hint_from_type(market_type))
-            requested_quantity = float(quantity or 0.0)
-            requested_notional = float(notional or 0.0)
-            if (requested_quantity > 0) == (requested_notional > 0):
-                raise ValueError("Provide exactly one of quantity or notional")
             if asset_class == "us_equity":
                 asset = self._trading_client.get_asset(sym)
                 if not bool(getattr(asset, "tradable", False)):
@@ -409,7 +444,7 @@ class AlpacaClient:
 
             # Brief poll for fill status
             time.sleep(2)
-            order = self._trading_client.get_order_by_id(order.id)
+            order = self._refresh_accepted_order(order, protection=take_profit_price > 0 or stop_loss_price > 0)
 
             filled_qty = float(order.filled_qty or 0)
             avg_price = float(order.filled_avg_price or 0)
@@ -434,6 +469,7 @@ class AlpacaClient:
                     "submitted_at": str(order.submitted_at),
                     "client_order_id": str(getattr(order, "client_order_id", "") or client_order_id),
                     **self._order_commission_snapshot(order),
+                    **self._protection_snapshot(order, take_profit_price, stop_loss_price),
                 },
             )
         except Exception as e:
@@ -454,6 +490,10 @@ class AlpacaClient:
     ) -> OrderResult:
         """Place a limit order. extended_hours=True for pre/post-market."""
         try:
+            quantity = order_number(quantity)
+            price = order_number(price)
+            take_profit_price = order_number(take_profit_price, allow_zero=True)
+            stop_loss_price = order_number(stop_loss_price, allow_zero=True)
             self._ensure_connected()
             modules = _ensure_alpaca()
             sym, asset_class = parse_symbol(symbol, market_hint=_market_hint_from_type(market_type))
@@ -501,7 +541,7 @@ class AlpacaClient:
             req = modules["LimitOrderRequest"](**request_kwargs)
             order = self._trading_client.submit_order(order_data=req)
             time.sleep(1)
-            order = self._trading_client.get_order_by_id(order.id)
+            order = self._refresh_accepted_order(order, protection=take_profit_price > 0 or stop_loss_price > 0)
 
             filled_qty = float(order.filled_qty or 0)
             avg_price = float(order.filled_avg_price or 0)
@@ -522,6 +562,7 @@ class AlpacaClient:
                     "extended_hours": extended_hours,
                     "client_order_id": str(getattr(order, "client_order_id", "") or client_order_id),
                     **self._order_commission_snapshot(order),
+                    **self._protection_snapshot(order, take_profit_price, stop_loss_price),
                 },
             )
         except Exception as e:
@@ -658,7 +699,11 @@ class AlpacaClient:
     ) -> List[Dict[str, Any]]:
         """Return account-owned Alpaca executions, one row per fill activity."""
         requested_limit = max(1, min(int(limit or 100), 500))
-        requested_symbol = str(symbol or "").replace("/", "").replace("-", "").upper()
+        def fill_symbol(value):
+            normalized, asset_class = parse_symbol(str(value or ""))
+            return normalized.replace("/", "") if asset_class == "crypto" else normalized
+
+        requested_symbol = fill_symbol(symbol)
         activities = self.get_account_activities(
             activity_types=["FILL"],
             direction="desc",
@@ -667,7 +712,7 @@ class AlpacaClient:
         )
         output: List[Dict[str, Any]] = []
         for activity in activities:
-            row_symbol = str(activity.get("symbol") or "").replace("/", "").replace("-", "").upper()
+            row_symbol = fill_symbol(activity.get("symbol"))
             if requested_symbol and row_symbol != requested_symbol:
                 continue
             quantity = abs(_num(activity.get("qty") or activity.get("quantity")))

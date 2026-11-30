@@ -166,6 +166,14 @@ def test_old_records_remain_readable_without_fabricated_reason():
 @pytest.mark.parametrize('surface', ['web', 'agent'])
 def test_result_update_failure_keeps_the_saved_entry_record_identity(opening, monkeypatch, surface):
     client, admin, headers, body, calls, reason = opening
+    from app.services.quick_trade import orders
+
+    body.update(market_type='swap', trailing_stop_pct=0.02)
+    for module in (quick_trade, orders):
+        monkeypatch.setattr(
+            module, 'attach_quick_trade_protection',
+            lambda *args, **kwargs: pytest.fail('protection must wait for a durable fill record'),
+        )
     original = quick_trade._record_quick_trade
     def fail_only_completion(**kwargs):
         return None if kwargs.get('record_id') else original(**kwargs)
@@ -177,6 +185,8 @@ def test_result_update_failure_keeps_the_saved_entry_record_identity(opening, mo
     else:
         result = agent_orders._place_live_order(body={**body, 'market':'Crypto', 'qty':2}, user_id=1)
     assert result['trade_id'] == calls[0]
+    assert result['protection_status'] == 'failed'
+    assert result['protection_error'] == 'quickTrade.protection.reviewRequired'
     with admin.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SELECT * FROM qd_quick_trades WHERE user_id=1')
         rows = cur.fetchall()

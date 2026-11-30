@@ -36,6 +36,11 @@ def parse_quick_trade_metadata(raw_result: Any) -> dict[str, Any]:
     metadata = candidate if isinstance(candidate, dict) else {}
     return {
         "entry_reason": metadata.get("entry_reason") if isinstance(metadata.get("entry_reason"), str) else "",
+
+        "protection_status": str(metadata.get("protection_status") or "not_requested"),
+        "trailing_stop_pct": _number(metadata.get("trailing_stop_pct")),
+        "trailing_activation_pct": _number(metadata.get("trailing_activation_pct")),
+        "protected_filled_qty": _number(metadata.get("protected_filled_qty")),
         "margin_mode": metadata.get("margin_mode") or "",
         "requested_base_qty": _number(metadata.get("requested_base_qty")),
         "notional_usdt": _number(metadata.get("notional_usdt")),

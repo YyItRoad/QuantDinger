@@ -40,6 +40,7 @@ from app.services.live_trading.position_query import resolve_reduce_only_quantit
 from app.services.live_trading.position_ownership import supports_position_coexistence
 from app.utils.numeric_precision import format_decimal
 from app.services.live_trading.base import LiveTradingError
+from app.services.market_schedule import EquityOrderSessionError, equity_order_session_error
 from app.services.pending_orders.fill_records import (
     persist_strategy_fill, proportional_spot_position_fill_quantity,
     trade_close_reason_from_payload,
@@ -213,6 +214,12 @@ class PendingOrderWorker(
                     FROM qd_quick_trades
                     WHERE (
                             status IN ('submitted', 'partially_filled')
+                            OR raw_result->'_quick_trade'->>'protection_status' IN ('pending_fill', 'dispatching')
+                            OR (
+                                raw_result->'_quick_trade'->>'protection_status' = 'attached'
+                                AND COALESCE(filled_amount, 0) > COALESCE(
+                                    (raw_result->'_quick_trade'->>'protected_filled_qty')::numeric, 0)
+                            )
                             OR (
                                 (status = 'filled' OR (status = 'cancelled' AND source = 'trade_discipline'
                                     AND (raw_result->'_discipline_exit'->>'key') IS NOT NULL))
@@ -240,7 +247,19 @@ class PendingOrderWorker(
         for raw_row in rows:
             row = dict(raw_row)
             try:
-                self._sync_one_quick_trade_order(row)
+                from app.services.live_trading.execution_lock import trade_execution_key, trade_execution_lock
+                key = trade_execution_key(
+                    user_id=int(row.get("user_id") or 0), credential_id=int(row.get("credential_id") or 0),
+                    market_type=str(row.get("market_type") or "swap"), symbol=str(row.get("symbol") or ""),
+                )
+                with trade_execution_lock(key, timeout_sec=0):
+                    with get_db_connection() as db:
+                        cur = db.cursor()
+                        cur.execute("SELECT * FROM qd_quick_trades WHERE id = %s", (row["id"],))
+                        fresh = cur.fetchone()
+                        cur.close()
+                    if fresh:
+                        self._sync_one_quick_trade_order(dict(fresh))
             except Exception as exc:
                 logger.warning(
                     "Quick Trade reconciliation failed trade_id=%s: %s",
@@ -288,44 +307,23 @@ class PendingOrderWorker(
             max_wait_sec=0.25,
         )
         observed_filled = max(0.0, float(enrich.get("filled") or 0.0))
-        cumulative_avg = max(0.0, float(enrich.get("avg_price") or 0.0))
+        cumulative_avg = max(0.0, float(enrich.get("avg_price") or row.get("avg_fill_price") or 0.0))
         previous_filled = max(0.0, float(row.get("filled_amount") or 0.0))
         cumulative_filled = max(previous_filled, observed_filled)
         if observed_filled + ALPACA_FILL_DELTA_EPSILON < previous_filled:
             cumulative_avg = float(row.get("avg_fill_price") or 0.0)
-        protected_filled = max(0.0, float(metadata.get("protected_filled_qty") or 0.0))
-        delta_to_protect = cumulative_filled - protected_filled
-        protection_error = ""
-        metadata_changed = False
-        if delta_to_protect > ALPACA_FILL_DELTA_EPSILON and cumulative_avg > 0:
-            try:
-                protection_result = attach_quick_trade_protection(
-                    client,
-                    symbol=str(row.get("symbol") or ""),
-                    side=str(row.get("side") or ""),
-                    filled_qty=delta_to_protect,
-                    avg_price=cumulative_avg,
-                    tp_price=float(row.get("tp_price") or 0.0),
-                    sl_price=float(row.get("sl_price") or 0.0),
-                    market_type=market_type,
-                    exchange_config=exchange_config,
-                    leverage=float(row.get("leverage") or 1.0),
-                    margin_mode=margin_mode,
-                    client_order_id=f"qdsync{trade_id}",
-                )
-                if protection_result:
-                    prior = metadata.get("native_protection")
-                    metadata["native_protection"] = (
-                        list(prior) if isinstance(prior, list) else []
-                    ) + protection_result
-                    metadata["protected_filled_qty"] = cumulative_filled
-                    metadata["native_protection_error"] = ""
-                    metadata["protection_status"] = "attached"
-                    metadata_changed = True
-            except Exception as exc:
-                protection_error = str(exc)
-                metadata["native_protection_error"] = protection_error
-                metadata["protection_status"] = "failed"
+        from app.services.quick_trade.protection_submission import reconcile_filled_protection
+        outcome = reconcile_filled_protection(
+            row, metadata, client, cumulative_filled=cumulative_filled, cumulative_avg=cumulative_avg,
+            epsilon=ALPACA_FILL_DELTA_EPSILON, exchange_config=exchange_config,
+            market_type=market_type, margin_mode=margin_mode,
+            client_order_id=self._protection_client_order_id(trade_id, cumulative_filled),
+            submit=attach_quick_trade_protection,
+        )
+        if outcome is None:
+            return
+        metadata_changed, protection_error = outcome
+        blocked = metadata.get("protection_status") in {"failed", "dispatching"}
 
         status_qty, quantity_changed = quick_trade_status_quantity(
             client, row=row, metadata=metadata, market_type=market_type,
@@ -339,9 +337,11 @@ class PendingOrderWorker(
         )
         if row.get("status") == "cancelled" and stored_raw.get("_discipline_exit"):
             status = "cancelled"
+        if status in {"cancelled", "failed"} and cumulative_filled <= 0 and not blocked:
+            metadata["protection_status"] = "not_requested"
+            metadata_changed = True
         metadata["exchange_status"] = str(enrich.get("status") or metadata.get("exchange_status") or "")
         metadata["last_reconciled_at"] = int(time.time())
-        stored_raw["_quick_trade"] = metadata
         avg_to_store = cumulative_avg or float(row.get("avg_fill_price") or 0.0)
         fee_to_store = max(float(row.get("commission") or 0.0), float(enrich.get("fee") or 0.0))
         fee_ccy = str(enrich.get("fee_ccy") or row.get("commission_ccy") or "").strip().upper()
@@ -362,7 +362,6 @@ class PendingOrderWorker(
             fee_quote = fee_update.get("commission_quote")
             metadata["fee_status"] = fee_update["fee_status"]
             metadata["fees_by_ccy"] = fee_update["fees_by_ccy"]
-            stored_raw["_quick_trade"] = metadata
         else:
             from app.services.live_trading.fee_quote import fee_to_quote
             fee_quote = fee_to_quote(
@@ -389,27 +388,28 @@ class PendingOrderWorker(
             cur.execute(
                 """
                 UPDATE qd_quick_trades
-                SET status = %s,
-                    filled_amount = %s,
-                    avg_fill_price = %s,
+                SET status = CASE WHEN status IN ('filled', 'cancelled', 'failed') THEN status ELSE %s END,
+                    filled_amount = GREATEST(COALESCE(filled_amount, 0), %s),
+                    avg_fill_price = CASE WHEN COALESCE(filled_amount, 0) <= %s THEN %s ELSE avg_fill_price END,
                     commission = %s,
                     commission_ccy = %s,
                     commission_quote = %s,
                     error_msg = %s,
-                    raw_result = %s
+                    raw_result = jsonb_set(COALESCE(raw_result, '{}'::jsonb), '{_quick_trade}',
+                        COALESCE(raw_result->'_quick_trade', '{}'::jsonb) || %s::jsonb)
                 WHERE id = %s
-                  AND (status IN ('submitted', 'partially_filled', 'filled')
-                       OR (status = 'cancelled' AND source = 'trade_discipline' AND (raw_result->'_discipline_exit'->>'key') IS NOT NULL))
+                  AND status IN ('submitted', 'partially_filled', 'filled', 'cancelled', 'failed')
                 """,
                 (
                     status,
+                    cumulative_filled,
                     cumulative_filled,
                     avg_to_store,
                     fee_to_store,
                     fee_ccy,
                     fee_quote,
                     error_msg,
-                    json.dumps(stored_raw, ensure_ascii=False),
+                    json.dumps(metadata, ensure_ascii=False),
                     trade_id,
                 ),
             )
@@ -456,7 +456,7 @@ class PendingOrderWorker(
         sc = load_strategy_configs(strategy_id)
         exchange_config = resolve_exchange_config(sc.get("exchange_config") or {}, user_id=int(sc.get("user_id") or 1))
         exchange_id = str(exchange_config.get("exchange_id") or row.get("exchange_id") or "").strip().lower()
-        if exchange_id not in {"alpaca", "tiger", "webull"}:
+        if exchange_id not in {"alpaca", "tiger", "webull", "forthright"}:
             return
 
         try:
@@ -472,8 +472,8 @@ class PendingOrderWorker(
                 AlpacaClient = _AlpacaClient
             except Exception:
                 AlpacaClient = None
-        from app.services.openapi_brokers import TigerClient, WebullClient
-        supported = (TigerClient, WebullClient)
+        from app.services.openapi_brokers import TigerClient, WebullClient, ForthrightClient
+        supported = (TigerClient, WebullClient, ForthrightClient)
         if not isinstance(client, supported) and (AlpacaClient is None or not isinstance(client, AlpacaClient)):
             return
 
@@ -525,7 +525,7 @@ class PendingOrderWorker(
         delta = cumulative_filled - previous_filled
         if cumulative_filled > ALPACA_FILL_DELTA_EPSILON and cumulative_avg > 0:
             delta_avg = cumulative_avg
-            if previous_filled > 0 and previous_avg > 0:
+            if delta > ALPACA_FILL_DELTA_EPSILON and previous_filled > 0 and previous_avg > 0:
                 delta_notional = cumulative_filled * cumulative_avg - previous_filled * previous_avg
                 if delta_notional > 0:
                     delta_avg = delta_notional / delta
@@ -1628,6 +1628,25 @@ class PendingOrderWorker(
             _console_print=console,
         )
 
+    def _reject_equity_session_order(self, order_id: int, strategy_id: int, error: str) -> None:
+        self._mark_failed(order_id=order_id, error=error)
+        append_strategy_log(
+            strategy_id, "info",
+            f"Unsubmitted equity instruction expired ({error}); no automatic replay at next open. "
+            f"The strategy will evaluate fresh conditions during trading hours. pending_id={order_id}",
+        )
+
+    def _live_order_notifier(self, order_id: int, order_row: dict, payload: dict, ctx) -> LiveOrderNotifier:
+        return LiveOrderNotifier(
+            order_id=order_id, strategy_id=ctx.strategy_id,
+            order_row=order_row, payload=payload,
+            notifier=self._notifier,
+            load_notification_config=self._load_notification_config,
+            load_strategy_name=self._load_strategy_name,
+            resolved_exchange_id=ctx.exchange_id,
+            resolved_credential_id=int(credential_id_from_exchange_config(ctx.exchange_config) or 0),
+        )
+
     def _execute_live_order(self, *, order_id: int, order_row: Dict[str, Any], payload: Dict[str, Any]) -> None:
         """
         Execute a pending order using direct exchange REST clients.
@@ -1673,17 +1692,12 @@ class PendingOrderWorker(
         market_category = ctx.market_category
         market_type = ctx.market_type
 
-        live_notifier = LiveOrderNotifier(
-            order_id=order_id,
-            strategy_id=strategy_id,
-            order_row=order_row,
-            payload=payload,
-            notifier=self._notifier,
-            load_notification_config=self._load_notification_config,
-            load_strategy_name=self._load_strategy_name,
-            resolved_exchange_id=exchange_id,
-            resolved_credential_id=int(credential_id_from_exchange_config(exchange_config) or 0),
-        )
+        session_error = equity_order_session_error(market_category, queued_at=order_row.get("created_at"))
+        if session_error:
+            self._reject_equity_session_order(order_id, strategy_id, session_error)
+            return
+
+        live_notifier = self._live_order_notifier(order_id, order_row, payload, ctx)
         _notify_live_best_effort = live_notifier.notify
 
         client = None
@@ -1720,6 +1734,7 @@ class PendingOrderWorker(
                 strategy_id=strategy_id,
                 exchange_config=exchange_config,
                 client_order_id=broker_client_oid,
+                market_category=market_category,
                 prepare_submission=self._broker_submission_preparer(
                     order_id=order_id, exchange_id="ibkr", market_type=market_type,
                     client_order_id=broker_client_oid,
@@ -1737,11 +1752,11 @@ class PendingOrderWorker(
             except ImportError:
                 pass
 
-        from app.services.openapi_brokers import TigerClient, WebullClient
+        from app.services.openapi_brokers import TigerClient, WebullClient, ForthrightClient
         stock_broker_id = ""
         if AlpacaClient is not None and isinstance(client, AlpacaClient):
             stock_broker_id = "alpaca"
-        elif isinstance(client, (TigerClient, WebullClient)):
+        elif isinstance(client, (TigerClient, WebullClient, ForthrightClient)):
             stock_broker_id = exchange_id
         if stock_broker_id:
             self._execute_stock_broker_order(
@@ -2452,6 +2467,7 @@ class PendingOrderWorker(
         exchange_config: Dict[str, Any],
         client_order_id: str = "",
         prepare_submission=None,
+        market_category: str = "USStock",
         _notify_live_best_effort,
         _console_print,
     ) -> None:
@@ -2503,6 +2519,7 @@ class PendingOrderWorker(
                 client, symbol=symbol, side=action, quantity=amount,
                 market_type=market_type, client_order_id=client_order_id,
                 order_type=order_type, limit_price=limit_price, bracket=bracket,
+                session_market=market_category, queued_at=order_row.get("created_at"),
                 protection={"take_profit_price": take_price, "stop_loss_price": stop_price} if bracket else None,
                 on_retry=lambda attempt, delay, category: append_strategy_log(
                     strategy_id,
@@ -2607,6 +2624,8 @@ class PendingOrderWorker(
                 amount_hint=filled,
             )
 
+        except EquityOrderSessionError as e:
+            self._reject_equity_session_order(order_id, strategy_id, str(e))
         except Exception as e:
             logger.error(f"IBKR order execution failed: pending_id={order_id}, strategy_id={strategy_id}, err={e}")
             if submission_accepted or self._is_ambiguous_submit_error(e):
@@ -2680,7 +2699,7 @@ class PendingOrderWorker(
                 signal_type=str(signal_type or ""),
                 entry_price=protection_ref,
             )
-            protection_kwargs = {}
+            protection_kwargs = {"reference_price": ref_price} if broker_name == "forthright" else {}
             if broker_name == "alpaca" and market_type_for_client == "USStock" and _stock_protection(payload, exchange_config, amount, stop_price, take_price):
                 protection_kwargs = {
                     "stop_loss_price": stop_price,
@@ -2690,6 +2709,7 @@ class PendingOrderWorker(
                 client, symbol=symbol, side=action, quantity=amount,
                 market_type=market_type_for_client, client_order_id=client_order_id,
                 order_type=order_type, limit_price=limit_price, protection=protection_kwargs,
+                session_market=mc, queued_at=order_row.get("created_at"),
                 on_retry=lambda attempt, delay, category: append_strategy_log(
                     strategy_id,
                     "warning",
@@ -2794,6 +2814,8 @@ class PendingOrderWorker(
                 amount_hint=filled,
             )
 
+        except EquityOrderSessionError as e:
+            self._reject_equity_session_order(order_id, strategy_id, str(e))
         except Exception as e:
             logger.error(f"Alpaca order execution failed: pending_id={order_id}, strategy_id={strategy_id}, err={e}")
             if submission_accepted or self._is_ambiguous_submit_error(e):
