@@ -19,6 +19,7 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING
 
 from app.utils.db import get_db_connection
+from app.utils.db_postgres import run_after_commit
 from app.utils.numeric_precision import to_decimal
 from app.utils.pnl import calc_unrealized_pnl
 
@@ -1010,7 +1011,8 @@ def apply_fill_to_local_position(
                 check_position_management_lifecycle,
             )
 
-            check_position_management_lifecycle(sid, source="confirmed fill")
+            # A lifecycle lookup failure must not roll back the confirmed fill.
+            run_after_commit(check_position_management_lifecycle, sid, source="confirmed fill")
             return profit, None, matched_entry
         # Keep entry price for remaining position.
         new_high = max(cur_high or px, px)

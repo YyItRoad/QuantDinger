@@ -1,5 +1,11 @@
 # Broker signature security review
 
+## 本 fork 的 v6.0.4 合并
+
+Webull 使用券商现行规范的 SHA-256 正文摘要和 HMAC-SHA256 请求签名，沿用签名版本 1.0。下文保留上游 PR 对旧协议的历史审查。
+
+Forthright 沿用 SHA-256 HTTP 正文摘要。它参与请求签名，由券商用来核对收到的正文。密码存储仍由原加密凭证模块负责。
+
 ## PR #411 CodeQL findings
 
 The six new findings are separate from the passing backend tests, repository

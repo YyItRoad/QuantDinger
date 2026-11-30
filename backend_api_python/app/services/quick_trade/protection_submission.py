@@ -2,7 +2,7 @@
 
 from app.services.quick_trade import protection_journal
 from app.services.quick_trade.orders import quick_trade_protection_status
-from app.services.quick_trade.protection_policy import validate_manual_protection
+from app.services.quick_trade.protection_policy import protection_error_code, validate_manual_protection
 
 
 def finish_recorded_protection(trade_id, metadata, client, *, submit, **kwargs):
@@ -16,7 +16,7 @@ def finish_recorded_protection(trade_id, metadata, client, *, submit, **kwargs):
         responses = submit(client, **kwargs)
     except Exception as exc:
         responses = list(getattr(exc, "responses", []))
-        error = str(exc)
+        error = protection_error_code(exc, fallback="quickTrade.protection.reviewRequired")
     status, error = quick_trade_protection_status(
         requested=requested, market_type=kwargs["market_type"],
         filled_qty=kwargs["filled_qty"], avg_price=kwargs["avg_price"],
@@ -82,7 +82,7 @@ def reconcile_filled_protection(
         )
         error = ""
     except Exception as exc:
-        error = str(exc)
+        error = protection_error_code(exc, fallback="quickTrade.protection.reviewRequired")
         metadata.update(
             native_protection=prior + list(getattr(exc, "responses", [])),
             native_protection_error=error, protection_status="failed",

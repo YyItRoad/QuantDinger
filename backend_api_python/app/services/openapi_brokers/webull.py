@@ -17,13 +17,12 @@ from .base import (BrokerApiError, BrokerOrderResult, _HttpClient, _number,
                    _compact_json, _canonical_order_status, _data_list)
 
 
+WEBULL_SIGNATURE_ALGORITHM = "HMAC-SHA256"
+
+
 def _webull_body_checksum(body: str) -> str:
-    """Return the checksum required by Webull OpenAPI signature version 1.0."""
-    # Webull mandates MD5(body) inside its HMAC-SHA1 signing input over HTTPS.
-    # This is not password storage; replacing the digest breaks authentication.
-    # https://developer.webull.com/apis/docs/authentication/signature/
-    payload = body.encode("utf-8")
-    return hashlib.md5(payload, usedforsecurity=False).hexdigest().upper()  # lgtm[py/weak-sensitive-data-hashing]  # NOSONAR
+    """Return the uppercase body digest required by Webull's SHA-256 signature."""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest().upper()
 
 
 @dataclass(frozen=True)
@@ -59,7 +58,7 @@ class WebullClient(_HttpClient):
             **{str(k): str(v) for k, v in (params or {}).items() if v is not None},
             "host": self.host,
             "x-app-key": self.config.app_key.strip(),
-            "x-signature-algorithm": "HMAC-SHA1",
+            "x-signature-algorithm": WEBULL_SIGNATURE_ALGORITHM,
             "x-signature-nonce": nonce,
             "x-signature-version": "1.0",
             "x-timestamp": timestamp,
@@ -70,9 +69,9 @@ class WebullClient(_HttpClient):
             parts.append(_webull_body_checksum(body))
         source = "&".join(parts)
         encoded = quote(source, safe="")
-        # Webull declares HMAC-SHA1 in the signed protocol headers above, so
-        # changing this digest would make valid requests fail authentication.
-        digest = hmac.new((self.config.app_secret + "&").encode("utf-8"), encoded.encode("utf-8"), hashlib.sha1).digest()  # NOSONAR
+        digest = hmac.digest(
+            (self.config.app_secret + "&").encode("utf-8"), encoded.encode("utf-8"), "sha256",
+        )
         return base64.b64encode(digest).decode("ascii")
 
     def _request(self, method: str, path: str, *, params: Optional[dict] = None, body: Optional[dict] = None) -> Any:
@@ -87,7 +86,7 @@ class WebullClient(_HttpClient):
             "Host": self.host,
             "x-app-key": self.config.app_key.strip(),
             "x-timestamp": timestamp,
-            "x-signature-algorithm": "HMAC-SHA1",
+            "x-signature-algorithm": WEBULL_SIGNATURE_ALGORITHM,
             "x-signature-version": "1.0",
             "x-signature-nonce": nonce,
             "x-version": "v3",

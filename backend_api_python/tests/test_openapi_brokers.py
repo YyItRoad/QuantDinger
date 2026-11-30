@@ -177,7 +177,7 @@ def test_webull_strategy_execution_keeps_stock_symbol(monkeypatch):
     assert captured["body"]["new_orders"][0]["symbol"] == "AAPL"
 
 
-def test_webull_signature_matches_hmac_sha1_contract():
+def test_webull_signature_matches_hmac_sha256_contract():
     client = WebullClient(WebullConfig(app_key="app-key", app_secret="secret", environment="sandbox"))
     params = {"account_id": "123", "page_size": 20}
     timestamp = "2026-10-29T01:02:03Z"
@@ -186,13 +186,13 @@ def test_webull_signature_matches_hmac_sha1_contract():
     actual = client.build_signature("POST", "/trading/orders/place", params, body, timestamp, nonce)
     signing = {
         "account_id": "123", "page_size": "20", "host": "api.sandbox.webull.com",
-        "x-app-key": "app-key", "x-signature-algorithm": "HMAC-SHA1",
+        "x-app-key": "app-key", "x-signature-algorithm": "HMAC-SHA256",
         "x-signature-nonce": nonce, "x-signature-version": "1.0", "x-timestamp": timestamp,
     }
     canonical = "&".join(f"{key}={signing[key]}" for key in sorted(signing))
-    source = f"/trading/orders/place&{canonical}&{hashlib.md5(body.encode()).hexdigest().upper()}"
+    source = f"/trading/orders/place&{canonical}&{hashlib.sha256(body.encode()).hexdigest().upper()}"
     expected = base64.b64encode(
-        hmac.new(b"secret&", quote(source, safe="").encode("utf-8"), hashlib.sha1).digest()
+        hmac.new(b"secret&", quote(source, safe="").encode("utf-8"), hashlib.sha256).digest()
     ).decode("ascii")
     assert actual == expected
 
