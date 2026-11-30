@@ -119,7 +119,8 @@ MANAGEMENT_OUTPUT = {"timeframe": "1h", "timeframe_evidence": "1h", "entry_reaso
     ('{"fixed_stop_price":"89"}', False),
     ('{"fixed_stop_price":"90","leverage":50}', False),
 ])
-def test_llm_output_must_match_pinned_plan_stop(monkeypatch, model_output, accepted):
+@pytest.mark.parametrize("prefix", ["", '<think>仅是分析草稿 {"fixed_stop_price":999}</think>\n'])
+def test_llm_output_must_match_pinned_plan_stop(monkeypatch, model_output, accepted, prefix):
     @contextmanager
     def transaction(self):
         yield None
@@ -129,7 +130,7 @@ def test_llm_output_must_match_pinned_plan_stop(monkeypatch, model_output, accep
         {"id": "v2", "snapshot": {"direction": "long", "risk_inputs": {"stop_price": "80"}}},
         {"id": "v1", "snapshot": dict(PLAN_BASIS, direction="long", risk_inputs={"stop_price": "90"})},
     ]))
-    llm = Mock(return_value=json.dumps(dict(MANAGEMENT_OUTPUT, **json.loads(model_output))))
+    llm = Mock(return_value=prefix + json.dumps(dict(MANAGEMENT_OUTPUT, **json.loads(model_output))))
     monkeypatch.setattr(LLMService, "call_llm_api", llm)
     args = (3, {"plan_id": "p", "version_id": "v1"}, {"params": {"x": 1}}, "long")
     if accepted:

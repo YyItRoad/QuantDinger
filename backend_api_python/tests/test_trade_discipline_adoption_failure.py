@@ -181,7 +181,10 @@ def parameter_recovery(source_db, runtime, monkeypatch):
         "id": "v", "snapshot": {"direction": "long", "hypothesis": "回踩支撑",
                                  "analysis_timeframe": "1h", "decision_timeframe": "1h"},
     }]))
-    model = Mock(return_value='{}')
+    model = Mock(return_value=json.dumps({
+        "timeframe": None, "timeframe_evidence": None, "entry_reason": "回踩支撑",
+        "reason_evidence": "回踩支撑", "fixed_stop_price": None, "stop_evidence": None,
+    }))
     monkeypatch.setattr(LLMService, "call_llm_api", model)
     monkeypatch.setattr(adoption, "create_managed_strategy", Mock(side_effect=AssertionError("invalid plan must not adopt")))
     orders = Mock(return_value=[])
@@ -276,10 +279,17 @@ def test_parameter_failure_exits_next_poll_and_rechecks_before_submission(source
     assert len(runtime.posts) == 1
 
 
-@pytest.mark.parametrize("error", [TimeoutError("fixture timeout"), ValueError("fixture provider unavailable")])
-def test_model_call_failure_retries_without_an_exit_record(parameter_recovery, error):
+@pytest.mark.parametrize("response", [
+    TimeoutError("fixture timeout"), ValueError("fixture provider unavailable"),
+    '<think>参数草稿 {"timeframe":null}</think>{"timeframe":',
+    '<think>无最终结果 {"timeframe":null}', '{"error":"provider unavailable"}', '{"timeframe":null}',
+])
+def test_model_unavailable_or_incomplete_retries_without_an_exit_record(parameter_recovery, response):
     observe, requests, _, model, _ = parameter_recovery
-    model.side_effect = error
+    if isinstance(response, Exception):
+        model.side_effect = response
+    else:
+        model.return_value = response
     for round_at in (ROUND, NEXT):
         observe(round_at)
         assert failure.read_parameter_failure(1, 901, CANDIDATE) is None

@@ -403,7 +403,9 @@ def _process_exit(row, *, exit_from, lookback_hours, still_active):
                 if (not settings or side not in settings["templates"] or datetime.fromisoformat(meta["opened_at"]) < settings["from"]
                         or (failed_start_exit and adoption_identity(credential_id, meta["instrument"], side, meta["opening_fill_id"]) != failure["adoption_key"])
                         or has_exit_order_conflict(user_id, failure, side, _read_orders(client, meta["instrument"]))):
-                    audit("exit_deferred", **context, reason="adoption_failure_scope_or_orders_changed")
+                    reason = ("start_failure_scope_or_orders_changed" if failed_start_exit
+                              else "parameter_failure_scope_or_orders_changed")
+                    audit("exit_deferred", **context, reason=reason)
                     return
             def authorized():
                 return (still_active() and is_live_trading_enabled() and exit_start_from_env() is not None

@@ -26,6 +26,7 @@ entry_reason 用最多 500 字的中文总结开仓时的交易依据和失效�
 计划已指定固定止损但价格含糊或有冲突时，fixed_stop_price 返回 null，stop_evidence 返回有疑问的原文片段，保留供人工核对。
 不要输出仓位、杠杆、策略代码或输入计划没有明确给出的交易价格。"""
 
+PLAN_PARAMETER_FIELDS = {"timeframe", "timeframe_evidence", "entry_reason", "reason_evidence", "fixed_stop_price"}
 
 def audit(step, *, user_id, credential_id=None, **fields):
     logger.info("trade_discipline %s", json.dumps(
@@ -244,21 +245,23 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
         {"role": "user", "content": json.dumps(dict(fields, supported_timeframes=sorted(SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES)),
                                                ensure_ascii=False)},
     ], temperature=0, timeout_seconds=10, use_fallback=False, try_alternative_providers=False)
-    # 只把已返回内容的校验错误定为参数失败。计划查库与模型调用在此边界之外，
-    # 任何调用异常（即使也是 ValueError）都只通知复核，不能作为退出证据。
+    # MiniMax 会在最终结果前加思考段。仅移除完整的前缀，再解码整段最终结果。
+    # 调用异常、截断及无法识别的响应只通知复核，不能作为退出证据。
+    if not isinstance(response, str):
+        raise ValueError("Plan model returned no text")
+    final = re.sub(r"\A<think>.*?</think>\s*", "", response.strip(), count=1, flags=re.DOTALL)
+    output = json.loads(final)
+    if not isinstance(output, dict) or not PLAN_PARAMETER_FIELDS <= set(output) <= PLAN_PARAMETER_FIELDS | {"stop_evidence"}:
+        raise ValueError("Plan model returned no parameter object")
     try:
-        return _validate_plan_response(response, fields, template)
+        return _validate_plan_parameters(output, fields, template)
     except (ValueError, TypeError) as exc:
         raise InvalidPlanParameters(str(exc)) from exc
 
 
-def _validate_plan_response(response, fields, template):
+def _validate_plan_parameters(output, fields, template):
     from app.services.strategy_v2.position_management_timeframe import normalize_position_management_timeframe
 
-    output = json.loads(response)
-    required = {"timeframe", "timeframe_evidence", "entry_reason", "reason_evidence", "fixed_stop_price"}
-    if not isinstance(output, dict) or not required <= set(output) <= required | {"stop_evidence"}:
-        raise ValueError("Invalid plan parameter response")
     timeframe = output["timeframe"]
     if not isinstance(timeframe, str) or not timeframe.strip():
         raise ValueError("Plan management timeframe unavailable")
