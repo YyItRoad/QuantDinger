@@ -266,6 +266,12 @@ class HourlyDisciplineObserver:
                         position.update(due)
                 apply_poll_window(report, position, now, adoption=self._adoption,
                                   adoption_config_error=self._adoption_config_error)
+                # 开仓纪律已经通过。参数失败通知跨轮生效时，先复核人工介入，
+                # 同一仓位只进入拟接管和拟退出中的一个分支。
+                if position["outcome"] == "proposed_adoption":
+                    from app.trade_discipline.adoption_failure import review_parameter_failure
+
+                    review_parameter_failure(report, position, now, exit_enabled=self._exit_from is not None)
                 audit("position_decision", user_id=report["user_id"], credential_id=report["credential_id"],
                       round_at=now, instrument=position.get("instrument") or position["symbol"],
                       side=position["side"], outcome=position["outcome"], reason=position.get("reason"),

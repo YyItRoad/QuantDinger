@@ -160,3 +160,142 @@ def test_next_poll_and_worker_recheck_real_request(source_db, runtime, monkeypat
         assert runtime.reads == [runtime.posts[0][0]] and len(runtime.posts) == 1
         return
     assert not runtime.posts
+
+
+@pytest.fixture
+def parameter_recovery(source_db, runtime, monkeypatch):
+    """原通知和请求使用真实数据库，模型及交易所通信使用模拟结果。"""
+    from app.services.llm import LLMService
+    from app.trade_discipline import observation
+
+    for name, function in _SQL.items():
+        monkeypatch.setattr(exits, name, function)
+    for key, value in {
+            "TRADE_DISCIPLINE_AUTO_ADOPT_ENABLED": "true",
+            "TRADE_DISCIPLINE_ADOPTION_FROM": START.isoformat(),
+            "TRADE_DISCIPLINE_ADOPTION_TEMPLATES_JSON": json.dumps(TEMPLATES)}.items():
+        monkeypatch.setenv(key, value)
+
+    approved = {"passed_round": ROUND - timedelta(hours=1), "plan_id": "p", "version_id": "v"}
+    monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[{
+        "id": "v", "snapshot": {"direction": "long", "hypothesis": "回踩支撑",
+                                 "analysis_timeframe": "1h", "decision_timeframe": "1h"},
+    }]))
+    model = Mock(return_value=json.dumps({
+        "timeframe": None, "timeframe_evidence": None, "entry_reason": "回踩支撑",
+        "reason_evidence": "回踩支撑", "fixed_stop_price": None, "stop_evidence": None,
+    }))
+    monkeypatch.setattr(LLMService, "call_llm_api", model)
+    monkeypatch.setattr(adoption, "create_managed_strategy", Mock(side_effect=AssertionError("invalid plan must not adopt")))
+    orders = Mock(return_value=[])
+    monkeypatch.setattr(failure, "read_adoption_orders", orders)
+    monkeypatch.setattr(adoption, "_read_orders", orders)
+    monkeypatch.setattr(observation, "observe_account", lambda **kw: {
+        "user_id": 1, "credential_id": 901, "positions": [
+            dict(CANDIDATE, outcome="opening_passed", reason=None, prior_pass=approved,
+                 size=runtime.qty, plan_checks=[], entry_client_ids={"1": "ios_fixture"})
+        ],
+    })
+
+    def observe(now):
+        scheduler = observation.HourlyDisciplineObserver(
+            now=now, adoption=adoption.adoption_settings_from_env(), exit_from=START,
+        )
+        scheduler._observe(now, {"user_id": 1, "credential_id": 901, "manual_only": True})
+
+    def requests():
+        with source_db.cursor() as cur:
+            cur.execute("SELECT id FROM qd_quick_trades WHERE user_id=1 AND source='trade_discipline' ORDER BY id")
+            return [row[0] for row in cur.fetchall()]
+
+    def worker(request_id):
+        exits._process_exit(dict(user_id=1, credential_id=901, symbol=CANDIDATE["symbol"], id=request_id),
+                            exit_from=START, lookback_hours=24, still_active=lambda: True)
+
+    return observe, requests, worker, model, orders
+
+
+@pytest.mark.parametrize("intervention", ["none", "manual_manager", "manual_reduce", "protective_order", "query_failed"])
+def test_parameter_failure_exits_next_poll_and_rechecks_before_submission(source_db, runtime, parameter_recovery, intervention):
+    observe, requests, worker, model, orders = parameter_recovery
+    notice = lambda: failure.read_parameter_failure(1, 901, CANDIDATE)
+    observe(ROUND)
+    saved = notice()
+    assert saved and saved["evidence"]["plan_version_id"] == "v"
+    assert failure.read_parameter_failure(2, 901, CANDIDATE) is None
+    assert failure.read_parameter_failure(1, 902, CANDIDATE) is None
+    assert not requests()
+
+    with source_db.cursor() as cur:
+        cur.execute("UPDATE qd_strategy_notifications SET created_at=%s WHERE id=%s",
+                    (ROUND + timedelta(minutes=1), saved["notice_id"]))
+    # 模拟进程重启后反复执行同一轮，只读回原通知。
+    observe(ROUND + timedelta(minutes=20))
+    assert notice()["notice_id"] == saved["notice_id"]
+    assert model.call_count == 1 and not requests()
+
+    observe(NEXT)
+    assert len(requests()) == 1
+    request_id = requests()[0]
+    observe(NEXT)
+    assert requests() == [request_id]
+    assert model.call_count == 1
+
+    if intervention == "manual_manager":
+        runtime.managed = "registered"
+    elif intervention == "manual_reduce":
+        runtime.qty = "0.50"
+        runtime.fills.append(dict(runtime.fills[0], action="reduce", fill_id="11", filled_at=NEXT.isoformat()))
+    elif intervention == "protective_order":
+        orders.return_value = [{"side": "SELL", "positionSide": "LONG"}]
+    elif intervention == "query_failed":
+        orders.side_effect = adoption.AdoptionDeferred("open_orders_unavailable")
+
+    runtime.now = NEXT + timedelta(minutes=1)
+    if intervention != "none":
+        if intervention == "query_failed":
+            with pytest.raises(adoption.AdoptionDeferred):
+                worker(request_id)
+        else:
+            worker(request_id)
+        assert not runtime.posts
+        if intervention == "protective_order":
+            assert notice()["intervened"] is True
+            orders.return_value = []
+            observe(NEXT + timedelta(hours=1))
+            assert requests() == [request_id]
+        return
+
+    runtime.timeout = True
+    with pytest.raises(TimeoutError):
+        worker(request_id)
+    client_order_id, quantity = runtime.posts[0]
+    assert str(quantity) in {"0.70", "0.7"}
+    assert requests() == [request_id]
+    runtime.now += timedelta(seconds=31)
+    runtime.timeout = False
+    worker(request_id)
+    assert runtime.reads == [client_order_id]
+    assert len(runtime.posts) == 1
+
+
+@pytest.mark.parametrize("response", [
+    TimeoutError("fixture timeout"), ValueError("fixture provider unavailable"),
+    '<think>参数草稿 {"timeframe":null}</think>{"timeframe":',
+    '<think>无最终结果 {"timeframe":null}', '{"error":"provider unavailable"}', '{"timeframe":null}',
+    json.dumps(dict(timeframe="4h", timeframe_evidence="无法对照的引文",
+                    entry_reason="回踩支撑", reason_evidence="回踩支撑", fixed_stop_price=None, stop_evidence=None)),
+    json.dumps(dict(timeframe="1h", timeframe_evidence="1h", entry_reason="回踩支撑",
+                    reason_evidence="无法对照的引文", fixed_stop_price=None, stop_evidence=None)),
+])
+def test_model_unavailable_or_incomplete_retries_without_an_exit_record(parameter_recovery, response):
+    observe, requests, _, model, _ = parameter_recovery
+    if isinstance(response, Exception):
+        model.side_effect = response
+    else:
+        model.return_value = response
+    for round_at in (ROUND, NEXT):
+        observe(round_at)
+        assert failure.read_parameter_failure(1, 901, CANDIDATE) is None
+        assert not requests()
+    assert model.call_count == 2

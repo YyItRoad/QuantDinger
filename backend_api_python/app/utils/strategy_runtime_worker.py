@@ -225,6 +225,8 @@ def main() -> int:
     import numpy as np
     import pandas as pd
     from app.services.instrument_rules import InstrumentRulesSnapshot
+    from app.services.strategy_v2.contract import compile_strategy_v2
+    from app.services.strategy_v2.position_management_timeframe import effective_position_management_program
     from app.services.strategy_v2.runtime import (
         StrategyV2BacktestRunner,
         StrategyV2LiveSession,
@@ -254,8 +256,14 @@ def main() -> int:
         backtest_result = None
         if mode == "init_live":
             resolver = _UniverseResolver(initial.get("universe_members"))
+            # Use the same effective subscription as the parent that loaded the live frames.
+            program = effective_position_management_program(
+                compile_strategy_v2(code, discovery_snapshot=discovery_snapshot),
+                initial.get("position_management"),
+            )
             session = StrategyV2LiveSession(
                 code=code,
+                program=program,
                 frames=initial.get("frames") or {},
                 frequency_frames=initial.get("frequency_frames") or None,
                 initial_capital=float(initial.get("initial_capital") or 0.0),
@@ -263,7 +271,6 @@ def main() -> int:
                 deployment_risk=initial.get("deployment_risk") or None,
                 universe_resolver=resolver,
                 schedule_timezone=str(initial.get("schedule_timezone") or "UTC"),
-                discovery_snapshot=discovery_snapshot,
             )
         elif mode == "run_backtest":
             resolver = _UniverseResolver(

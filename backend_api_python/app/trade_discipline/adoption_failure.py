@@ -1,5 +1,6 @@
-"""Scheduler 识别已登记但启动失败的接管；Worker 提交退出前复核同一失败事实。"""
+"""Scheduler 识别接管参数或策略启动失败，Worker 复核原失败事实后执行退出。"""
 
+import json
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -12,6 +13,86 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 UNATTENDED_START_FAILURE = "adoption_start_failed_unattended"
+UNATTENDED_PARAMETER_FAILURE = "adoption_parameters_failed_unattended"
+
+
+def _parameter_notice_key(credential_id, position):
+    key = adoption_identity(credential_id, position["instrument"], position["side"], position["opening_fill_id"])
+    return f"manager-parameters:{key}"
+
+
+def record_parameter_failure(user_id, credential_id, position):
+    from app.trade_discipline.notice_delivery import record_notice
+
+    # 专用事件键与旧通用异常通知区分。失败通知即人工窗口的持久化凭据，
+    # 同一开仓重入读取原记录，不能把后来成交覆盖到首次失败的快照里。
+    evidence = {key: str(position[key]) for key in ("opening_fill_id", "last_fill_id", "opened_at")}
+    evidence["quantity"] = str(position["size"])
+    evidence["plan_version_id"] = str(position["approved_plan"]["version_id"])
+    return record_notice(
+        user_id=user_id, credential_id=credential_id, event_key=_parameter_notice_key(credential_id, position),
+        kind="needs_review", symbol=position["symbol"], side=position["side"], quantity=position["size"],
+        reason="plan_parameters_unavailable", plan_version_id=evidence["plan_version_id"], parameter_failure=evidence,
+    )
+
+
+def read_parameter_failure(user_id, credential_id, position):
+    # 凭证、合约、方向和开仓成交都在键内，并单独限定通知的用户及失败类型。
+    with get_db_connection() as db, closing(db.cursor()) as cur:
+        cur.execute("""SELECT id, payload_json, created_at AT TIME ZONE 'UTC' AS notified_at
+            FROM qd_strategy_notifications WHERE user_id=%s AND strategy_id IS NULL
+            AND signal_type='discipline_needs_review'
+            AND NULLIF(payload_json,'')::jsonb->'_discipline_notice'->>'key'=%s
+            AND NULLIF(payload_json,'')::jsonb->'parameter_failure' IS NOT NULL
+            ORDER BY id LIMIT 1""", (user_id, _parameter_notice_key(credential_id, position)))
+        row = cur.fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["payload_json"])
+    return {"notice_id": row["id"], "notified_at": row["notified_at"].isoformat(),
+            "evidence": payload["parameter_failure"],
+            "intervened": payload["_discipline_notice"].get("adoption_exit_intervened") is True}
+
+
+def parameter_failure_is_due(failure, position, now):
+    if not failure or failure["intervened"]:
+        return False
+    # 用真实落通知时间跨轮判断。即使模型响应跨过整点，该通知实际所在轮也不发送退出。
+    notified = datetime.fromisoformat(failure["notified_at"])
+    current_round = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    saved = failure["evidence"]
+    return (
+        notified < current_round
+        and all(saved.get(key) == str(position.get(key)) for key in ("opening_fill_id", "last_fill_id", "opened_at"))
+        and Decimal(saved["quantity"]) == Decimal(str(position["size"]))
+    )
+
+
+def review_parameter_failure(report, position, now, *, exit_enabled):
+    """接管轮次先读原失败通知，确认无人处理时改走 Scheduler 的原退出分支。"""
+    from app.trade_discipline.manual import audit
+
+    user_id, credential_id = report["user_id"], report["credential_id"]
+    side, instrument = position["side"], position["instrument"]
+    context = dict(user_id=user_id, credential_id=credential_id, instrument=instrument, side=side,
+                   opening_fill_id=position["opening_fill_id"], round_at=now)
+    try:
+        failure = read_parameter_failure(user_id, credential_id, position)
+        if failure is None:
+            return
+        position.update(outcome="parameter_failure_waiting", reason="plan_parameters_unavailable")
+        if (not exit_enabled or not parameter_failure_is_due(failure, position, now)
+                or failure["evidence"]["plan_version_id"] != str(position["approved_plan"]["version_id"])):
+            return
+        if has_exit_order_conflict(user_id, failure, side, read_adoption_orders(user_id, credential_id, instrument)):
+            audit("parameter_failure_exit_deferred", **context, reason="open_orders_present")
+            return
+        position.update(outcome="proposed_exit", reason=UNATTENDED_PARAMETER_FAILURE,
+                        proposed_quantity=position["size"], parameter_failure=failure)
+        audit("parameter_failure_exit_due", **context, notice_id=failure["notice_id"])
+    except Exception as exc:
+        position.update(outcome="needs_review", reason="plan_parameters_unavailable")
+        audit("parameter_failure_exit_deferred", **context, reason="recheck_unavailable", error_type=type(exc).__name__)
 
 
 def failed_start(cur, user_id, strategy_id, now):
@@ -87,8 +168,9 @@ def has_exit_order_conflict(user_id, failure, side, orders):
                         (f"discipline-delivery:{user_id}:{notice_id}",))
             cur.execute("""UPDATE qd_strategy_notifications SET payload_json=jsonb_set(
                 payload_json::jsonb,'{_discipline_notice,adoption_exit_intervened}','true'::jsonb)::text
-                WHERE id=%s AND user_id=%s AND strategy_id=%s AND signal_type='discipline_start_failed'""",
-                        (notice_id,user_id,failure["strategy_id"]))
+                WHERE id=%s AND user_id=%s AND strategy_id IS NOT DISTINCT FROM %s AND signal_type=%s""",
+                        (notice_id, user_id, failure.get("strategy_id"),
+                         "discipline_start_failed" if "strategy_id" in failure else "discipline_needs_review"))
             db.commit()
     return True
 

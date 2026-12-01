@@ -21,11 +21,13 @@ PLAN_MANAGEMENT_PROMPT = """你负责从原交易计划中总结现有持仓的�
 timeframe 只能使用输入给出的支持周期。优先采用计划明确的管理周期，否则结合决策周期和退出规则判断；不可用分析周期或 EMA25 周期机械代替。timeframe_evidence 引用计划中的周期字段值或原文片段。
 entry_reason 用最多 500 字的中文总结开仓时的交易依据和失效逻辑，不得写成纪律通过、自动接管或声称系统执行了开仓。reason_evidence 引用计划的交易依据原文。
 周期或原因缺少依据时，相应字段返回 null，不猜测。
+每个 evidence 字段优先复制一段原文，不加解释或字段名。例如 decision_timeframe 是 1h 时，可以直接返回 "1h"。
 计划明确设定实盘固定止损时，fixed_stop_price 返回正数，stop_evidence 返回包含该止损的原文片段。
 计划未设定固定止损时，两项都返回 null。支撑压力、候选失效观察位和明确标注为非止损指令的价位不算固定止损。
 计划已指定固定止损但价格含糊或有冲突时，fixed_stop_price 返回 null，stop_evidence 返回有疑问的原文片段，保留供人工核对。
 不要输出仓位、杠杆、策略代码或输入计划没有明确给出的交易价格。"""
 
+PLAN_PARAMETER_FIELDS = {"timeframe", "timeframe_evidence", "entry_reason", "reason_evidence", "fixed_stop_price"}
 
 def audit(step, *, user_id, credential_id=None, **fields):
     logger.info("trade_discipline %s", json.dumps(
@@ -119,9 +121,9 @@ def assess_manual_opening(inventory, position, events, report, observed_at, look
     # 被修改、撤销或行情变化再次改变开仓结论。已有历史请求缺少判定时继续走旧核对。
     exit_decision = inventory.get("discipline_exit")
     if inventory.get("exit_recheck") and exit_decision:
-        from app.trade_discipline.adoption_failure import UNATTENDED_START_FAILURE
+        from app.trade_discipline.adoption_failure import UNATTENDED_PARAMETER_FAILURE, UNATTENDED_START_FAILURE
 
-        if (exit_decision.get("reason") not in {"no_plan", "ema25_direction_blocked", UNATTENDED_START_FAILURE}
+        if (exit_decision.get("reason") not in {"no_plan", "ema25_direction_blocked", UNATTENDED_START_FAILURE, UNATTENDED_PARAMETER_FAILURE}
                 or exit_decision.get("opening_fill_id") != report["opening_fill_id"]
                 or exit_decision.get("opened_at") != report["opened_at"]):
             return dict(report, outcome="needs_review", reason="exit_decision_identity_changed")
@@ -220,12 +222,17 @@ def apply_poll_window(report, position, now, *, adoption=None, adoption_config_e
           plan_version_id=(previous or plan)["version_id"])
 
 
+class InvalidPlanParameters(ValueError):
+    """模型已返回内容，但内容无法作为接管参数。"""
+
+
+class UnverifiedPlanEvidence(ValueError):
+    """模型的引文无法回查，参数是否有效尚不能确认。"""
+
+
 def load_plan_parameters(user_id, approved_plan, template, direction):
     from app.services.llm import LLMService
-    from app.services.strategy_v2.position_management_timeframe import (
-        SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES,
-        normalize_position_management_timeframe,
-    )
+    from app.services.strategy_v2.position_management_timeframe import SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES
 
     repo = PlanRepository()
     with repo.transaction() as cur:
@@ -242,33 +249,71 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
         {"role": "system", "content": PLAN_MANAGEMENT_PROMPT},
         {"role": "user", "content": json.dumps(dict(fields, supported_timeframes=sorted(SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES)),
                                                ensure_ascii=False)},
-    ], temperature=0, timeout_seconds=10, use_fallback=False, try_alternative_providers=False)
-    output = json.loads(response)
-    required = {"timeframe", "timeframe_evidence", "entry_reason", "reason_evidence", "fixed_stop_price"}
-    if not isinstance(output, dict) or not required <= set(output) <= required | {"stop_evidence"}:
-        raise ValueError("Invalid plan parameter response")
+    ], temperature=0, timeout_seconds=25, use_fallback=False, try_alternative_providers=False)
+    # MiniMax 会在最终结果前加思考段。仅移除完整的前缀，再解码整段最终结果。
+    # 调用异常、截断及无法识别的响应只通知复核，不能作为退出证据。
+    if not isinstance(response, str):
+        raise ValueError("Plan model returned no text")
+    final = re.sub(r"\A<think>.*?</think>\s*", "", response.strip(), count=1, flags=re.DOTALL)
+    output = json.loads(final)
+    if not isinstance(output, dict) or not PLAN_PARAMETER_FIELDS <= set(output) <= PLAN_PARAMETER_FIELDS | {"stop_evidence"}:
+        raise ValueError("Plan model returned no parameter object")
+    try:
+        return _validate_plan_parameters(output, fields, template)
+    except UnverifiedPlanEvidence:
+        raise
+    except ValueError as exc:
+        raise InvalidPlanParameters(str(exc)) from exc
+
+
+def _plan_citations(evidence, sources):
+    """逐项核对原文或模型返回的「字段: 原文；字段: 原文」格式。"""
+    if not isinstance(evidence, str) or not evidence.strip():
+        return []
+    evidence = evidence.strip()
+    for field, value in sources.items():
+        if isinstance(value, str) and evidence in value:
+            return [(field, evidence)]
+
+    citations = []
+    for item in re.split(r"[;；]\s*(?=[a-z_][a-z0-9_.]*\s*[:：])", evidence):
+        match = re.fullmatch(r"([a-z_][a-z0-9_.]*)\s*[:：]\s*(.+)", item.strip(), flags=re.DOTALL)
+        if match is None:
+            return []
+        field, quote = match.groups()
+        value = sources.get(field)
+        if not isinstance(value, str) or not quote.strip() or quote not in value:
+            return []
+        citations.append((field, quote))
+    return citations
+
+
+def _validate_plan_parameters(output, fields, template):
+    from app.services.strategy_v2.position_management_timeframe import normalize_position_management_timeframe
+
     timeframe = output["timeframe"]
     if not isinstance(timeframe, str) or not timeframe.strip():
         raise ValueError("Plan management timeframe unavailable")
     timeframe = normalize_position_management_timeframe(timeframe)
-    timeframe_evidence = output["timeframe_evidence"]
-    narrative = [fields[name] for name in ("primary_strategy", "hypothesis", "entry_trigger", "invalidation",
-                                           "exit_rules", "wait_conditions") if isinstance(fields[name], str)]
+    narrative = {name: fields[name] for name in ("primary_strategy", "hypothesis", "entry_trigger", "invalidation",
+                                                 "exit_rules", "wait_conditions")}
     # 周期引用可以是原计划中的结构化周期，也可以来自退出或管理描述。
     # 对结构化周期的直接引用，要求归一化后与结果一致，防止模型无依据换周期。
-    if not isinstance(timeframe_evidence, str) or not timeframe_evidence.strip():
-        raise ValueError("Plan management timeframe evidence unavailable")
-    if timeframe_evidence in {fields["analysis_timeframe"], fields["decision_timeframe"]}:
-        if normalize_position_management_timeframe(timeframe_evidence) != timeframe:
+    timeframe_fields = {name: fields[name] for name in ("analysis_timeframe", "decision_timeframe")}
+    citations = _plan_citations(output["timeframe_evidence"], timeframe_fields | narrative)
+    # 计划已有同一个明确决策周期时，可直接核对周期值。引文格式问题本身无法
+    # 证明参数错了，缺独立依据时只进入复核，确认与已核实的周期冲突才算失败。
+    if not citations and str(fields["decision_timeframe"] or "").strip().lower() != timeframe:
+        raise UnverifiedPlanEvidence("Plan management timeframe evidence unavailable")
+    for field, quote in citations:
+        if field in timeframe_fields and (quote != timeframe_fields[field]
+                                           or normalize_position_management_timeframe(quote) != timeframe):
             raise ValueError("Plan management timeframe evidence conflicts")
-    elif not any(timeframe_evidence in text for text in narrative):
-        raise ValueError("Plan management timeframe evidence unavailable")
     entry_reason = output["entry_reason"]
-    reason_evidence = output["reason_evidence"]
-    if (not isinstance(entry_reason, str) or not 0 < len(entry_reason.strip()) <= 500
-            or not isinstance(reason_evidence, str) or not reason_evidence.strip()
-            or not any(reason_evidence in text for text in narrative)):
+    if not isinstance(entry_reason, str) or not 0 < len(entry_reason.strip()) <= 500:
         raise ValueError("Plan entry reason unavailable")
+    if not _plan_citations(output["reason_evidence"], narrative):
+        raise UnverifiedPlanEvidence("Plan entry reason evidence unavailable")
     price = output["fixed_stop_price"]
     structured = (fields["risk_inputs"] or {}).get("stop_price")
     params = dict(template.get("params", {}))
@@ -276,7 +321,12 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
     if price is None:
         # 必须明确返回两项 null。原计划有结构化止损或模型引用了含糊的止损时，
         # 转人工核对。确认未设置的仓位由 ATR 管理，不继承模板中的固定止损价格。
-        if structured is not None or "stop_evidence" not in output or output["stop_evidence"] is not None:
+        if structured is not None:
+            raise ValueError("Unverified stop price")
+        stop_evidence = output.get("stop_evidence")
+        if "stop_evidence" not in output or (stop_evidence is not None and not _plan_citations(stop_evidence, fields)):
+            raise UnverifiedPlanEvidence("Stop evidence unavailable")
+        if stop_evidence is not None:
             raise ValueError("Unverified stop price")
         params.pop("fixed_stop_price", None)
         return result
@@ -288,11 +338,11 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
             if stop != Decimal(str(structured)):
                 raise ValueError("Conflicting stop price")
         else:
-            quote = output.get("stop_evidence")
-            text_fields = [value for value in fields.values() if isinstance(value, str)]
-            if not isinstance(quote, str) or not quote.strip() or not any(quote in text for text in text_fields):
-                raise ValueError("Stop evidence unavailable")
-            numbers = re.findall(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\d.])", quote)
+            stop_quotes = _plan_citations(output.get("stop_evidence"), fields)
+            if not stop_quotes:
+                raise UnverifiedPlanEvidence("Stop evidence unavailable")
+            numbers = [number for _, quote in stop_quotes for number in re.findall(
+                r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\d.])", quote)]
             if not any(Decimal(number.replace(",", "")) == stop for number in numbers):
                 raise ValueError("Stop price missing from plan evidence")
         if not math.isfinite(float(stop)):

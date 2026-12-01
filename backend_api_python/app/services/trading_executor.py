@@ -795,10 +795,8 @@ class TradingExecutor:
             program = inspect_strategy_v2(code)
             user_id = int(strategy.get("user_id") or 0)
             trading_config = _json_object(strategy.get("trading_config"))
-            program = effective_position_management_program(
-                program,
-                _json_object(trading_config.get("position_management")),
-            )
+            position_management = _json_object(trading_config.get("position_management"))
+            program = effective_position_management_program(program, position_management)
             exchange_config = _json_object(strategy.get("exchange_config"))
             execution_mode = str(strategy.get("execution_mode") or "signal").strip().lower()
             if execution_mode not in {"signal", "live"}:
@@ -964,6 +962,7 @@ class TradingExecutor:
                 initial_capital=initial_capital,
                 params=runtime_params,
                 deployment_risk=trading_config.get("deployment_risk"),
+                position_management=position_management,
                 universe_members=initial_universe_members,
                 schedule_timezone=schedule_timezone,
                 max_memory_mb=int(

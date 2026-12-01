@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from app.services.strategy_v2.contract import compile_strategy_v2, inspect_strategy_v2
+from app.services.strategy_v2.position_management_timeframe import effective_position_management_program
 from app.services.strategy_v2.sandbox import (
     IsolatedStrategyV2LiveSession,
     StrategySandboxTerminatedError,
@@ -106,6 +107,29 @@ def test_live_callbacks_execute_through_isolated_process():
             universe_members=[symbol],
         )
         assert orders == []
+    finally:
+        session.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="kernel sandbox requires Linux")
+def test_live_position_manager_uses_the_configured_timeframe_in_the_isolated_process():
+    source = SOURCE.replace('context.subscribe(frequency="1d")',
+                            'context.subscribe(frequency="1h")\n'
+                            '    context.set_metadata(position_management_generic=True)')
+    management = {"enabled": True, "timeframe": "4h"}
+    program = effective_position_management_program(inspect_strategy_v2(source), management)
+    symbol = "Crypto:BTC/USDT@spot"
+    frame = _frame()
+    frame.index = pd.date_range("2026-01-01", periods=len(frame), freq="4h", tz="UTC")
+    frames = {symbol: frame}
+    session = IsolatedStrategyV2LiveSession(
+        code=source, program=program, frames=frames, frequency_frames={"4h": frames},
+        initial_capital=10_000.0, position_management=management, universe_members=[symbol],
+    )
+    try:
+        orders, _, timestamp = session.process(frames, frequency_frames={"4h": frames})
+        assert len(orders) == 1
+        assert timestamp == frame.index[-1]
     finally:
         session.close()
 

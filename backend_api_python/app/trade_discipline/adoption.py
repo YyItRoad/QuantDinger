@@ -127,7 +127,7 @@ def adopt_observed_position(*, user_id, credential_id, position, now, settings, 
     timeframe = template.get("timeframe")
     entry_reason = ""
     if position.get("approved_plan"):
-        from app.trade_discipline.manual import audit, load_plan_parameters
+        from app.trade_discipline.manual import InvalidPlanParameters, audit, load_plan_parameters
 
         context = dict(user_id=user_id, credential_id=credential_id, instrument=instrument, side=side,
                        round_at=now, opening_fill_id=opening_fill,
@@ -146,6 +146,14 @@ def adopt_observed_position(*, user_id, credential_id, position, now, settings, 
             plan_settings = load_plan_parameters(user_id, position["approved_plan"], template, side)
             params, timeframe = plan_settings["params"], plan_settings["timeframe"]
             entry_reason = plan_settings["entry_reason"]
+        except InvalidPlanParameters as exc:
+            from app.trade_discipline.adoption_failure import record_parameter_failure
+
+            notice_id = record_parameter_failure(user_id, credential_id, position)
+            audit("adoption_parameter_invalid", **context, notice_id=notice_id, error_type=type(exc).__name__)
+            if notice_id is not None:
+                return {"status": "waiting_for_parameter_review", "reason": "plan_parameters_unavailable"}
+            return {"status": "needs_review", "reason": "plan_parameters_unavailable"}
         except Exception as exc:
             audit("adoption_parameter_failed", **context, error_type=type(exc).__name__)
             return {"status": "needs_review", "reason": "plan_parameters_unavailable"}
