@@ -21,6 +21,7 @@ PLAN_MANAGEMENT_PROMPT = """你负责从原交易计划中总结现有持仓的�
 timeframe 只能使用输入给出的支持周期。优先采用计划明确的管理周期，否则结合决策周期和退出规则判断；不可用分析周期或 EMA25 周期机械代替。timeframe_evidence 引用计划中的周期字段值或原文片段。
 entry_reason 用最多 500 字的中文总结开仓时的交易依据和失效逻辑，不得写成纪律通过、自动接管或声称系统执行了开仓。reason_evidence 引用计划的交易依据原文。
 周期或原因缺少依据时，相应字段返回 null，不猜测。
+每个 evidence 字段优先复制一段原文，不加解释或字段名。例如 decision_timeframe 是 1h 时，可以直接返回 "1h"。
 计划明确设定实盘固定止损时，fixed_stop_price 返回正数，stop_evidence 返回包含该止损的原文片段。
 计划未设定固定止损时，两项都返回 null。支撑压力、候选失效观察位和明确标注为非止损指令的价位不算固定止损。
 计划已指定固定止损但价格含糊或有冲突时，fixed_stop_price 返回 null，stop_evidence 返回有疑问的原文片段，保留供人工核对。
@@ -244,7 +245,7 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
         {"role": "system", "content": PLAN_MANAGEMENT_PROMPT},
         {"role": "user", "content": json.dumps(dict(fields, supported_timeframes=sorted(SUPPORTED_POSITION_MANAGEMENT_TIMEFRAMES)),
                                                ensure_ascii=False)},
-    ], temperature=0, timeout_seconds=10, use_fallback=False, try_alternative_providers=False)
+    ], temperature=0, timeout_seconds=25, use_fallback=False, try_alternative_providers=False)
     # MiniMax 会在最终结果前加思考段。仅移除完整的前缀，再解码整段最终结果。
     # 调用异常、截断及无法识别的响应只通知复核，不能作为退出证据。
     if not isinstance(response, str):
@@ -259,6 +260,28 @@ def load_plan_parameters(user_id, approved_plan, template, direction):
         raise InvalidPlanParameters(str(exc)) from exc
 
 
+def _plan_citations(evidence, sources):
+    """逐项核对原文或模型返回的「字段: 原文；字段: 原文」格式。"""
+    if not isinstance(evidence, str) or not evidence.strip():
+        return []
+    evidence = evidence.strip()
+    for field, value in sources.items():
+        if isinstance(value, str) and evidence in value:
+            return [(field, evidence)]
+
+    citations = []
+    for item in re.split(r"[;；]\s*(?=[a-z_][a-z0-9_.]*\s*[:：])", evidence):
+        match = re.fullmatch(r"([a-z_][a-z0-9_.]*)\s*[:：]\s*(.+)", item.strip(), flags=re.DOTALL)
+        if match is None:
+            return []
+        field, quote = match.groups()
+        value = sources.get(field)
+        if not isinstance(value, str) or not quote.strip() or quote not in value:
+            return []
+        citations.append((field, quote))
+    return citations
+
+
 def _validate_plan_parameters(output, fields, template):
     from app.services.strategy_v2.position_management_timeframe import normalize_position_management_timeframe
 
@@ -266,23 +289,21 @@ def _validate_plan_parameters(output, fields, template):
     if not isinstance(timeframe, str) or not timeframe.strip():
         raise ValueError("Plan management timeframe unavailable")
     timeframe = normalize_position_management_timeframe(timeframe)
-    timeframe_evidence = output["timeframe_evidence"]
-    narrative = [fields[name] for name in ("primary_strategy", "hypothesis", "entry_trigger", "invalidation",
-                                           "exit_rules", "wait_conditions") if isinstance(fields[name], str)]
+    narrative = {name: fields[name] for name in ("primary_strategy", "hypothesis", "entry_trigger", "invalidation",
+                                                 "exit_rules", "wait_conditions")}
     # 周期引用可以是原计划中的结构化周期，也可以来自退出或管理描述。
     # 对结构化周期的直接引用，要求归一化后与结果一致，防止模型无依据换周期。
-    if not isinstance(timeframe_evidence, str) or not timeframe_evidence.strip():
+    timeframe_fields = {name: fields[name] for name in ("analysis_timeframe", "decision_timeframe")}
+    citations = _plan_citations(output["timeframe_evidence"], timeframe_fields | narrative)
+    if not citations:
         raise ValueError("Plan management timeframe evidence unavailable")
-    if timeframe_evidence in {fields["analysis_timeframe"], fields["decision_timeframe"]}:
-        if normalize_position_management_timeframe(timeframe_evidence) != timeframe:
+    for field, quote in citations:
+        if field in timeframe_fields and (quote != timeframe_fields[field]
+                                           or normalize_position_management_timeframe(quote) != timeframe):
             raise ValueError("Plan management timeframe evidence conflicts")
-    elif not any(timeframe_evidence in text for text in narrative):
-        raise ValueError("Plan management timeframe evidence unavailable")
     entry_reason = output["entry_reason"]
-    reason_evidence = output["reason_evidence"]
     if (not isinstance(entry_reason, str) or not 0 < len(entry_reason.strip()) <= 500
-            or not isinstance(reason_evidence, str) or not reason_evidence.strip()
-            or not any(reason_evidence in text for text in narrative)):
+            or not _plan_citations(output["reason_evidence"], narrative)):
         raise ValueError("Plan entry reason unavailable")
     price = output["fixed_stop_price"]
     structured = (fields["risk_inputs"] or {}).get("stop_price")
@@ -303,11 +324,11 @@ def _validate_plan_parameters(output, fields, template):
             if stop != Decimal(str(structured)):
                 raise ValueError("Conflicting stop price")
         else:
-            quote = output.get("stop_evidence")
-            text_fields = [value for value in fields.values() if isinstance(value, str)]
-            if not isinstance(quote, str) or not quote.strip() or not any(quote in text for text in text_fields):
+            stop_quotes = _plan_citations(output.get("stop_evidence"), fields)
+            if not stop_quotes:
                 raise ValueError("Stop evidence unavailable")
-            numbers = re.findall(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\d.])", quote)
+            numbers = [number for _, quote in stop_quotes for number in re.findall(
+                r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\d.])", quote)]
             if not any(Decimal(number.replace(",", "")) == stop for number in numbers):
                 raise ValueError("Stop price missing from plan evidence")
         if not math.isfinite(float(stop)):

@@ -148,6 +148,7 @@ def test_llm_output_must_match_pinned_plan_stop(monkeypatch, model_output, accep
 
 @pytest.mark.parametrize("quote, price, accepted", [
     ("止损设在90", "90", True),
+    ("invalidation: 止损设在90；hypothesis: 反弹受阻", "90", True),
     ("止损设在90", "89", False),
     ("止损设在89", "89", False),
     (None, "90", False),
@@ -206,6 +207,9 @@ def test_only_explicitly_absent_fixed_stop_uses_atr_only(monkeypatch, risk_input
 
 @pytest.mark.parametrize("changes", [
     {"timeframe": None}, {"timeframe": "5m"}, {"timeframe": "4h"}, {"timeframe_evidence": "凭空编造的依据"},
+    {"timeframe_evidence": "hypothesis: 反弹受阻；analysis_timeframe: 4h"},
+    {"timeframe_evidence": "decision_timeframe: 1h；exit_rules: 编造"},
+    {"reason_evidence": "hypothesis: 反弹受阻；entry_trigger: 编造"},
     {"entry_reason": ""}, {"entry_reason": "长" * 501}, {"reason_evidence": "不在原计划里"},
 ])
 def test_plan_rejects_unverified_period_or_reason(monkeypatch, changes):
@@ -222,6 +226,35 @@ def test_plan_rejects_unverified_period_or_reason(monkeypatch, changes):
     monkeypatch.setattr(LLMService, "call_llm_api", Mock(return_value=json.dumps(output)))
     with pytest.raises(ValueError):
         manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, "long")
+
+
+@pytest.mark.parametrize("side, timeframe, reason, stop", [
+    ("long", "1h", "突破后回踩确认", None),
+    ("short", "4h", "反弹确认受阻", 140),
+])
+def test_minimax_citations_reference_individual_plan_fields(monkeypatch, side, timeframe, reason, stop):
+    @contextmanager
+    def transaction(self):
+        yield None
+
+    rules = f"按 {timeframe} ATR 管理，" + ("不设固定止损" if stop is None else "固定止损设为 140")
+    monkeypatch.setattr(PlanRepository, "transaction", transaction)
+    monkeypatch.setattr(PlanRepository, "versions", Mock(return_value=[{
+        "id": "v1", "snapshot": dict(direction=side, analysis_timeframe="4h", decision_timeframe=timeframe,
+                                     entry_trigger=reason, hypothesis=reason, exit_rules=rules,
+                                     risk_inputs={} if stop is None else {"stop_price": str(stop)}),
+    }]))
+    output = dict(timeframe=timeframe, timeframe_evidence=f"exit_rules: 按 {timeframe} ATR 管理；decision_timeframe: {timeframe}",
+                  entry_reason=reason, reason_evidence=f"hypothesis: {reason}; entry_trigger: {reason}",
+                  fixed_stop_price=stop,
+                  stop_evidence=None if stop is None else f"exit_rules: {rules}；risk_inputs.stop_price: {stop}")
+    call = Mock(return_value="<think>合成思考</think>" + json.dumps(output))
+    monkeypatch.setattr(LLMService, "call_llm_api", call)
+
+    assert manual.load_plan_parameters(3, {"plan_id": "p", "version_id": "v1"}, {}, side) == {
+        "timeframe": timeframe, "entry_reason": reason, "params": {} if stop is None else {"fixed_stop_price": 140.0},
+    }
+    assert call.call_args.kwargs["timeout_seconds"] == 25
 
 
 def test_saved_pass_does_not_rejudge_plan_or_count_same_round(monkeypatch, caplog):
