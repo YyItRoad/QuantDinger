@@ -206,9 +206,10 @@ def test_only_explicitly_absent_fixed_stop_uses_atr_only(monkeypatch, risk_input
 
 
 @pytest.mark.parametrize("changes", [
-    {"timeframe": None}, {"timeframe": "5m"}, {"timeframe": "4h"}, {"timeframe_evidence": "凭空编造的依据"},
+    {"timeframe": None}, {"timeframe": "5m"}, {"timeframe": "4h"},
+    {"timeframe": "15m", "timeframe_evidence": "凭空编造的依据"},
     {"timeframe_evidence": "hypothesis: 反弹受阻；analysis_timeframe: 4h"},
-    {"timeframe_evidence": "decision_timeframe: 1h；exit_rules: 编造"},
+    {"timeframe": "15m", "timeframe_evidence": "decision_timeframe: 1h；exit_rules: 编造"},
     {"reason_evidence": "hypothesis: 反弹受阻；entry_trigger: 编造"},
     {"entry_reason": ""}, {"entry_reason": "长" * 501}, {"reason_evidence": "不在原计划里"},
 ])
@@ -232,7 +233,8 @@ def test_plan_rejects_unverified_period_or_reason(monkeypatch, changes):
     ("long", "1h", "突破后回踩确认", None),
     ("short", "4h", "反弹确认受阻", 140),
 ])
-def test_minimax_citations_reference_individual_plan_fields(monkeypatch, side, timeframe, reason, stop):
+@pytest.mark.parametrize("unsupported_citation_format", [False, True])
+def test_minimax_citations_reference_individual_plan_fields(monkeypatch, side, timeframe, reason, stop, unsupported_citation_format):
     @contextmanager
     def transaction(self):
         yield None
@@ -248,6 +250,8 @@ def test_minimax_citations_reference_individual_plan_fields(monkeypatch, side, t
                   entry_reason=reason, reason_evidence=f"hypothesis: {reason}; entry_trigger: {reason}",
                   fixed_stop_price=stop,
                   stop_evidence=None if stop is None else f"exit_rules: {rules}；risk_inputs.stop_price: {stop}")
+    if unsupported_citation_format:
+        output["timeframe_evidence"] = f"本计划的原始决策周期是 {timeframe}"
     call = Mock(return_value="<think>合成思考</think>" + json.dumps(output))
     monkeypatch.setattr(LLMService, "call_llm_api", call)
 

@@ -283,6 +283,10 @@ def test_parameter_failure_exits_next_poll_and_rechecks_before_submission(source
     TimeoutError("fixture timeout"), ValueError("fixture provider unavailable"),
     '<think>参数草稿 {"timeframe":null}</think>{"timeframe":',
     '<think>无最终结果 {"timeframe":null}', '{"error":"provider unavailable"}', '{"timeframe":null}',
+    json.dumps(dict(timeframe="4h", timeframe_evidence="无法对照的引文",
+                    entry_reason="回踩支撑", reason_evidence="回踩支撑", fixed_stop_price=None, stop_evidence=None)),
+    json.dumps(dict(timeframe="1h", timeframe_evidence="1h", entry_reason="回踩支撑",
+                    reason_evidence="无法对照的引文", fixed_stop_price=None, stop_evidence=None)),
 ])
 def test_model_unavailable_or_incomplete_retries_without_an_exit_record(parameter_recovery, response):
     observe, requests, _, model, _ = parameter_recovery
