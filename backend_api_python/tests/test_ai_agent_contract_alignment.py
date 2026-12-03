@@ -22,6 +22,17 @@ from app.routes.settings import CONFIG_SCHEMA
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_agent_kline_contract_describes_optional_crypto_product():
+    spec = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
+    operation = spec["paths"]["/api/agent/v1/klines"]["get"]
+    params = {parameter["name"]: parameter for parameter in operation["parameters"]}
+    assert operation["x-scope-class"] == "R"
+    assert params["exchange_id"]["required"] is False
+    assert params["market_type"]["required"] is False
+    assert params["market_type"]["schema"]["enum"] == ["spot", "swap"]
+    assert "400" in operation["responses"]
+
+
 def _local_markdown_targets(document: Path) -> set[Path]:
     text = document.read_text(encoding="utf-8")
     targets: set[Path] = set()

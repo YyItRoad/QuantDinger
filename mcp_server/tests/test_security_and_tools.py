@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -40,6 +41,19 @@ def test_gateway_tools_do_not_advertise_an_inferred_result_wrapper(fresh_module)
     tools = asyncio.run(fresh_module.mcp.list_tools())
     assert len(tools) == len(fresh_module.MCP_TOOL_NAMES)
     assert all(tool.outputSchema is None for tool in tools)
+
+
+@pytest.mark.parametrize("product", [{}, {"exchange_id": "binance", "market_type": "swap"}])
+def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monkeypatch, product):
+    gateway = Mock(return_value={"count": 0, "klines": []})
+    monkeypatch.setattr(fresh_module, "_get", gateway)
+    args = {
+        "market": "Crypto", "symbol": "XAU/USDT", "timeframe": "1H",
+        "limit": 3, "before_time": 1800000000, **product,
+    }
+    result = asyncio.run(fresh_module.mcp.call_tool("get_klines", args))
+    gateway.assert_called_once_with("/api/agent/v1/klines", params=args)
+    assert json.loads(result[0].text) == {"count": 0, "klines": []}
 
 
 @pytest.mark.parametrize("body", [{"strategy_id": 1}, {"items": [], "pagination": {"total": 0}}])

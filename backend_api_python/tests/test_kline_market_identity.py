@@ -1,8 +1,84 @@
 from importlib import import_module
 from inspect import unwrap
+from unittest.mock import Mock
 from urllib.parse import urlencode
 
-from flask import Flask
+import pytest
+from flask import Flask, g
+
+
+@pytest.mark.parametrize(
+    ("symbol", "product", "bars"),
+    [
+        ("XAU/USDT", {"exchange_id": "binance", "market_type": "swap"}, [{"time": 3600}, {"time": 7200}]),
+        ("XAG/USDT", {"exchange_id": "binance", "market_type": "swap"}, [{"time": 3600}, {"time": 7200}]),
+        ("XAG/USDT", {"exchange_id": "binance", "market_type": "swap"}, []),
+        ("BTC/USDT", {"exchange_id": "binance", "market_type": "spot"}, [{"time": 3600}]),
+        ("BTC/USDT", {}, [{"time": 3600}]),
+    ],
+)
+def test_agent_klines_preserves_explicit_product_and_legacy_routing(monkeypatch, symbol, product, bars):
+    from app.routes.agent_v1 import markets
+
+    fetch = Mock(return_value=bars)
+    monkeypatch.setattr(markets._kline_service, "get_kline", fetch)
+    query = {"market": "Crypto", "symbol": symbol, "timeframe": "1H", "limit": 2, **product}
+    with Flask(__name__).test_request_context(
+        "/api/agent/v1/klines", query_string={**query, "before_time": 10800}
+    ):
+        g.agent_token = {"markets": "*", "instruments": "*"}
+        response, status = unwrap(markets.klines)()
+
+    assert status == 200
+    assert response.get_json()["data"] == {
+        "market": "Crypto", "symbol": symbol, "timeframe": "1H", "count": len(bars), "klines": bars,
+    }
+    fetch.assert_called_once_with(**query, before_time=10800)
+
+
+@pytest.mark.parametrize(
+    ("market", "product"),
+    [
+        ("Crypto", {"exchange_id": "binance"}),
+        ("Crypto", {"market_type": "swap"}),
+        ("Crypto", {"exchange_id": ""}),
+        ("Crypto", {"exchange_id": "unknown", "market_type": "swap"}),
+        ("Crypto", {"exchange_id": "binance", "market_type": "option"}),
+        ("USStock", {"exchange_id": "binance", "market_type": "swap"}),
+    ],
+)
+def test_agent_klines_rejects_invalid_product_before_fetch(monkeypatch, market, product):
+    from app.routes.agent_v1 import markets
+
+    fetch = Mock()
+    monkeypatch.setattr(markets._kline_service, "get_kline", fetch)
+    with Flask(__name__).test_request_context(
+        "/api/agent/v1/klines", query_string={"market": market, "symbol": "XAU/USDT", **product}
+    ):
+        g.agent_token = {"markets": "*", "instruments": "*"}
+        _, status = unwrap(markets.klines)()
+
+    assert status == 400
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "allowlists",
+    [{"markets": "USStock", "instruments": "*"}, {"markets": "*", "instruments": "BTC/USDT"}],
+)
+def test_agent_klines_keeps_allowlists_for_explicit_products(monkeypatch, allowlists):
+    from app.routes.agent_v1 import markets
+
+    fetch = Mock()
+    monkeypatch.setattr(markets._kline_service, "get_kline", fetch)
+    with Flask(__name__).test_request_context(
+        "/api/agent/v1/klines?market=Crypto&symbol=XAU/USDT&exchange_id=binance&market_type=swap"
+    ):
+        g.agent_token = allowlists
+        _, status = unwrap(markets.klines)()
+
+    assert status == 403
+    fetch.assert_not_called()
 
 
 def _call_route(monkeypatch, query):

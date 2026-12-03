@@ -348,12 +348,19 @@ def get_klines(
     timeframe: str = "1D",
     limit: int = 300,
     before_time: int | None = None,
+    exchange_id: str | None = None,
+    market_type: str | None = None,
 ) -> Any:
-    """Return OHLCV bars for a symbol."""
+    """Return OHLCV bars. For Crypto, pass exchange_id and market_type (spot or swap) together to select a venue and product."""
     limit = max(1, min(2000, int(limit)))
     params = {"market": market, "symbol": symbol, "timeframe": timeframe, "limit": limit}
     if before_time is not None:
         params["before_time"] = int(before_time)
+    # MCP 只转发调用方提供的字段，Agent Gateway 统一校验参数组合和权限。
+    if exchange_id is not None:
+        params["exchange_id"] = exchange_id
+    if market_type is not None:
+        params["market_type"] = market_type
     return _get("/api/agent/v1/klines", params=params)
 
 

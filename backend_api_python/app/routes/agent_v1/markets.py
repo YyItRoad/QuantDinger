@@ -8,6 +8,7 @@ from app.data.market_symbols_seed import (
     search_symbols as seed_search_symbols,
 )
 from app.services.kline import KlineService
+from app.services.market_context import CRYPTO_MARKET_TYPES, SUPPORTED_CRYPTO_EXCHANGE_IDS
 from app.utils.agent_auth import (
     SCOPE_R, agent_required, instrument_allowed, market_allowed,
 )
@@ -83,6 +84,8 @@ def klines():
         timeframe          (default 1D)
         limit              1..2000 (default 300)
         before_time        unix seconds (optional, for backwards pagination)
+        exchange_id        optional Crypto exchange, paired with market_type
+        market_type        optional Crypto product (spot or swap), paired with exchange_id
     """
     market = (request.args.get("market") or "").strip()
     symbol = (request.args.get("symbol") or "").strip()
@@ -96,6 +99,22 @@ def klines():
         return error(403, f"Market not allowed: {market}", http=403)
     if not instrument_allowed(symbol):
         return error(403, f"Instrument not allowed: {symbol}", http=403)
+
+    exchange_id = request.args.get("exchange_id")
+    market_type = request.args.get("market_type")
+    product = {}
+    # Agent 和 MCP 共用这一处校验。未传参数的旧调用沿用默认行情路径。
+    # 显式查询必须同时指定交易所和产品，避免只传一项时推断成现货或默认交易所。
+    if exchange_id is not None or market_type is not None:
+        exchange_id = (exchange_id or "").strip().lower()
+        market_type = (market_type or "").strip().lower()
+        if market.lower() != "crypto" or not exchange_id or not market_type:
+            return error(400, "exchange_id and market_type must be supplied together for Crypto")
+        if exchange_id not in SUPPORTED_CRYPTO_EXCHANGE_IDS:
+            return error(400, "Unsupported crypto exchange_id")
+        if market_type not in CRYPTO_MARKET_TYPES:
+            return error(400, "market_type must be spot or swap")
+        product = {"exchange_id": exchange_id, "market_type": market_type}
 
     before_time = None
     if before_raw:
@@ -111,6 +130,7 @@ def klines():
             timeframe=timeframe,
             limit=limit,
             before_time=before_time,
+            **product,
         ) or []
     except Exception as exc:
         logger.error(f"agent_v1/klines failed: {exc}", exc_info=True)
