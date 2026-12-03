@@ -484,6 +484,12 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 name="trade-discipline-execution-indexes-20261127",
                 path=init_sql.parent / "20261127_trade_discipline_execution_indexes.sql",
             )
+            _apply_migration_component(
+                conn,
+                logger,
+                name="catalog-names-20261203",
+                path=init_sql.parent / "20261203_catalog_names.sql",
+            )
         logger.info("Database bootstrap components are current")
         _migration_progress("all components complete")
     except Exception as exc:

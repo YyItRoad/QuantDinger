@@ -718,11 +718,6 @@ def get_balance():
             "api_family": request.args.get("api_family", "").strip(),
             "resolve_product": request.args.get("resolve_product", "").strip(),
         }
-        requested_leverage = max(1, request.args.get("leverage", default=1, type=int) or 1)
-        requested_margin_mode = request.args.get("margin_mode", "cross").strip().lower()
-        if requested_margin_mode not in ("cross", "isolated"):
-            requested_margin_mode = "cross"
-
         def _compute_balance() -> Dict[str, Any]:
             swap_bal = empty_balance_dict()
             spot_bal = empty_balance_dict()
@@ -750,13 +745,9 @@ def get_balance():
                     if mt == market_type:
                         warm_quick_trade_account(
                             client,
-                            user_id=user_id,
-                            credential_id=credential_id,
                             exchange_id=exchange_id,
                             symbol=product_args["symbol"],
                             market_type=mt,
-                            leverage=requested_leverage,
-                            margin_mode=requested_margin_mode,
                         )
                     if mt == "spot":
                         spot_bal = parsed
@@ -810,8 +801,6 @@ def get_balance():
                 product_args["instrument_id"],
                 product_args["product_type"],
                 product_args["api_family"],
-                requested_leverage,
-                requested_margin_mode,
             ),
             _compute_balance,
             ttl_sec=8,
@@ -915,7 +904,7 @@ def _fetch_exchange_positions_raw(
     if isinstance(client, OkxClient):
         inst_id = to_okx_swap_inst_id(symbol)
         raw = client.get_positions(inst_id=inst_id, inst_type="SWAP")
-        return _normalize_okx_positions_raw(raw)
+        return _normalize_okx_positions_raw(raw, client=client)
 
     if isinstance(client, BinanceFuturesClient):
         return client.get_positions(symbol=symbol)
@@ -1027,6 +1016,7 @@ def _fetch_exchange_positions_raw(
                 from app.services.live_trading.fill_accounting import contract_multiplier
                 cs = contract_multiplier(client, 'htx', cc.replace('-', '/'))
                 q['positionAmt'] = abs(vol) * cs
+                q['positionSide'] = _infer_position_side_from_row(q).upper()
             out_items.append(q)
         logger.info("HTX positions for %s: %d items, sizes=%s", symbol, len(out_items),
                      [(p.get("contract_code"), p.get("volume"), p.get("positionAmt")) for p in out_items])
@@ -1085,7 +1075,7 @@ def get_position():
                 raw = _fetch_exchange_positions_raw(
                     client, exchange_config, symbol=symbol, market_type=market_type
                 )
-                positions = _parse_positions(raw)
+                positions = _parse_positions(raw, strict=True)
                 if market_type == "spot" and positions:
                     positions = _enrich_spot_positions(
                         positions,
@@ -1118,6 +1108,7 @@ def get_position():
             stale_ttl_sec=90,
             timeout_sec=10,
             namespace="quick_trade_position",
+            allow_stale=False,
             max_concurrent=6,
         )
 
@@ -1253,39 +1244,11 @@ def close_position(body):
         if want_side not in ("", "long", "short"):
             want_side = ""
 
-        fast_market_close = (
-            market_type == "swap"
-            and order_type == "market"
-            and close_scope == "full"
-            and close_size > 0
-            and want_side in ("long", "short")
+        # Closing quantities must come from a fresh venue snapshot, never UI cache.
+        raw = _fetch_exchange_positions_raw(
+            client, exchange_config, symbol=symbol, market_type=market_type
         )
-
-        # The UI already holds an exchange position snapshot. A reduce-only market
-        # order can safely use it without blocking on another position REST call.
-        if fast_market_close:
-            positions = [
-                {
-                    "symbol": symbol,
-                    "side": want_side,
-                    "size": close_size,
-                    "entry_price": 0.0,
-                    "mark_price": 0.0,
-                    "leverage": 1.0,
-                }
-            ]
-        else:
-            positions = []
-            try:
-                raw = _fetch_exchange_positions_raw(
-                    client, exchange_config, symbol=symbol, market_type=market_type
-                )
-                positions = _parse_positions(raw)
-            except Exception as pe:
-                logger.warning(f"Position fetch failed: {pe}")
-
-            if not positions:
-                return jsonify({"code": 0, "msg": f"No position found for {symbol}"}), 404
+        positions = _parse_positions(raw, strict=True)
 
         matches: list = []
         for pos in positions:
@@ -1304,7 +1267,7 @@ def close_position(body):
             position = matches[0]
         elif len(matches) > 1:
             if want_side in ("long", "short"):
-                position = matches[0]
+                return jsonify({"code": 0, "msg": "quickTrade.workflow.positionChanged"}), 409
             else:
                 return jsonify(
                     {
@@ -1317,6 +1280,8 @@ def close_position(body):
 
         position_side = str(position.get("side") or "").strip().lower()
         position_size = float(position.get("size") or 0)
+        if market_type == "swap" and position.get("margin_mode"):
+            exchange_config = {**exchange_config, "margin_mode": position["margin_mode"]}
         
         if position_size <= 0:
             return jsonify({"code": 0, "msg": "Position size is zero or invalid"}), 400
@@ -1391,9 +1356,8 @@ def close_position(body):
             snapshotter=exchange_quantity_snapshot,
         )
         logger.info(
-            "Quick Trade close prepared exchange=%s fast=%s elapsed_ms=%.1f",
+            "Quick Trade close prepared exchange=%s elapsed_ms=%.1f",
             exchange_id,
-            fast_market_close,
             (time.monotonic() - request_started) * 1000,
         )
         
@@ -1422,9 +1386,8 @@ def close_position(body):
                 market_type=market_type, exchange_config=exchange_config, client_order_id=client_order_id,
             )
         logger.info(
-            "Quick Trade close acknowledged exchange=%s fast=%s elapsed_ms=%.1f",
+            "Quick Trade close acknowledged exchange=%s elapsed_ms=%.1f",
             exchange_id,
-            fast_market_close,
             (time.monotonic() - request_started) * 1000,
         )
         
@@ -1440,7 +1403,7 @@ def close_position(body):
         commission_quote = None
         exchange_status = ""
         enrich = {"fee_status": "pending", "fees_by_ccy": {}}
-        if exchange_order_id and not fast_market_close:
+        if exchange_order_id:
             enrich = enrich_fill(
                 client,
                 order_id=exchange_order_id,
@@ -1484,7 +1447,6 @@ def close_position(body):
         if (
             order_type == "market"
             and close_scope == "full"
-            and not fast_market_close
         ):
             try:
                 verification = verify_full_market_close(
@@ -1497,7 +1459,7 @@ def close_position(body):
                     filled=filled,
                     status=status,
                     fetch_positions=_fetch_exchange_positions_raw,
-                    parse_positions=_parse_positions,
+                    parse_positions=lambda raw: _parse_positions(raw, strict=True),
                 )
                 remaining_size = verification["remaining_size"]
                 close_complete = verification["close_complete"]
