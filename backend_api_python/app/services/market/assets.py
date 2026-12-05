@@ -112,11 +112,15 @@ def get_market_asset(
     return normalize_asset_row(rows[0])
 
 
-def search_market_assets(*, market: str, keyword: str, limit: int = 20) -> list[dict[str, Any]]:
+def search_market_assets(
+    *, market: str, keyword: str, limit: int = 20,
+    include_products: bool = False, hot_only: bool = False,
+) -> list[dict[str, Any]]:
+    """从目录批量读取资产和产品。Agent 搜索可返回产品明细，也可沿用热门筛选。"""
     normalized_market = _clean(market)
     normalized_keyword = normalize_catalog_keyword(normalized_market, keyword)
     safe_limit = max(1, min(int(limit or 20), 100))
-    if not normalized_market or (not normalized_keyword and normalized_market != 'Futures'):
+    if not normalized_market or (not normalized_keyword and normalized_market != 'Futures' and not hot_only):
         return []
 
     like_value = f"%{normalized_keyword}%"
@@ -139,6 +143,12 @@ def search_market_assets(*, market: str, keyword: str, limit: int = 20) -> list[
     )
     if like_value == '%%':
         name_clause, name_params = '1 = 1', []
+    # 热门标记在交易产品上。资产发现沿用该标记，并在结果中附上该资产的全部有效产品。
+    hot_clause = "AND s.is_hot = 1" if hot_only else ""
+    hot_order = """
+        (SELECT MAX(hot.sort_order) FROM qd_market_symbols hot
+         WHERE hot.asset_id = qd_market_assets.id AND hot.is_active = 1 AND hot.is_hot = 1) DESC,
+    """ if hot_only else ""
     with get_db_connection() as db:
         cur = db.cursor()
         cur.execute(
@@ -152,8 +162,10 @@ def search_market_assets(*, market: str, keyword: str, limit: int = 20) -> list[
                 SELECT 1 FROM qd_market_symbols s
                 WHERE s.asset_id = qd_market_assets.id AND s.is_active = 1
                 {futures_clause}
+                {hot_clause}
               )
             ORDER BY
+              {hot_order}
               CASE WHEN UPPER(symbol) = ? THEN 0 WHEN UPPER(symbol) LIKE ? THEN 1 ELSE 2 END,
               symbol, id
             {'' if normalized_market == 'HKStock' else 'LIMIT ?'}
@@ -212,6 +224,10 @@ def search_market_assets(*, market: str, keyword: str, limit: int = 20) -> list[
         asset["market_types"] = sorted({p["market_type"] for p in products if p.get("market_type")})
         asset["exchange_ids"] = sorted({p["exchange_id"] for p in products if p.get("exchange_id")})
         asset["product_count"] = len(products)
+        if include_products:
+            # 公开产品身份字段，避免把整份交易产品内部元数据作为 MCP 契约。
+            fields = ("exchange_id", "market_type", "instrument_id", "settle_currency", "product_type", "api_family")
+            asset["products"] = [{field: product[field] for field in fields} for product in products]
         if normalized_market == 'Futures':
             asset['expiry'] = min((p['product_meta'].get('expiry', '') for p in products if p['product_meta'].get('expiry')), default='')
         output.append(asset)

@@ -112,6 +112,22 @@ def test_agent_openapi_matches_registered_route_source():
     assert _agent_route_operations() == documented
 
 
+def test_agent_watchlist_contract_links_discovery_and_mutations_by_asset_id():
+    spec = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
+    schemas = spec["components"]["schemas"]
+    assert "asset_id" in schemas["MarketSymbolAsset"]["required"]
+    product_fields = schemas["MarketSymbolAsset"]["properties"]["products"]["items"]["required"]
+    assert {"exchange_id", "market_type", "instrument_id", "settle_currency"} <= set(product_fields)
+    selection = schemas["WatchlistAssetSelection"]
+    assert {"required": ["asset_id"]} in selection["anyOf"]
+    assert {"required": ["market", "symbol"]} in selection["anyOf"]
+    for method in ("post", "delete"):
+        op = spec["paths"]["/api/agent/v1/research/watchlist"][method]
+        assert op["x-scope-class"] == "W"
+        assert any(p["name"] == "Idempotency-Key" and p["required"] for p in op["parameters"])
+        assert op["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/WatchlistAssetSelection")
+
+
 def _agent_route_scopes() -> dict[tuple[str, str], str | None]:
     """Map (method, path) to the scope letter declared by @agent_required(SCOPE_X)."""
     routes_root = BACKEND_ROOT / "backend_api_python" / "app" / "routes" / "agent_v1"

@@ -25,6 +25,49 @@
       }
     },
     "schemas": {
+      "WatchlistAssetSelection": {
+        "type": "object",
+        "description": "Select a logical asset by ID or a unique exact market/symbol pair. When both are given they must agree. Product filters validate availability, but are not saved on the watchlist.",
+        "anyOf": [
+          { "required": ["asset_id"] },
+          { "required": ["assetId"] },
+          { "required": ["market", "symbol"] }
+        ],
+        "properties": {
+          "asset_id": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+          "assetId": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807, "deprecated": true },
+          "market": { "type": "string" },
+          "symbol": { "type": "string" },
+          "name": { "type": "string", "description": "Legacy input. The asset name comes from the catalog." },
+          "exchange_id": { "type": "string" },
+          "market_type": { "type": "string" }
+        }
+      },
+      "MarketSymbolAsset": {
+        "type": "object",
+        "required": ["asset_id", "market", "symbol", "name", "products"],
+        "properties": {
+          "asset_id": { "type": "integer", "minimum": 1 },
+          "market": { "type": "string" },
+          "symbol": { "type": "string" },
+          "name": { "type": "string" },
+          "products": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["exchange_id", "market_type", "instrument_id", "settle_currency", "product_type", "api_family"],
+              "properties": {
+                "exchange_id": { "type": "string" },
+                "market_type": { "type": "string" },
+                "instrument_id": { "type": "string" },
+                "settle_currency": { "type": "string" },
+                "product_type": { "type": "string" },
+                "api_family": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
       "PositionManagementAdoptionError": {
         "allOf": [
           {
@@ -1092,14 +1135,32 @@
     },
     "/api/agent/v1/markets/{market}/symbols": {
       "get": {
-        "summary": "Search symbols within a market",
+        "summary": "Search catalog-backed symbols and their listed products",
+        "description": "Omit the keyword to list hot assets. Use the returned asset_id for watchlist changes.",
         "x-scope-class": "R",
         "parameters": [
           { "in": "path",  "name": "market",  "required": true, "schema": { "type": "string" } },
           { "in": "query", "name": "keyword", "required": false, "schema": { "type": "string" } },
           { "in": "query", "name": "limit",   "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
         ],
-        "responses": { "200": { "description": "OK" }, "403": { "description": "Market not in token allowlist" } }
+        "responses": {
+          "200": {
+            "description": "Matching assets in the standard Agent envelope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": { "type": "integer" },
+                    "message": { "type": "string" },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/MarketSymbolAsset" } }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "description": "Market not in token allowlist" }
+        }
       }
     },
     "/api/agent/v1/klines": {
@@ -1530,15 +1591,15 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "type": "object",
-                "required": ["asset_id"],
-                "properties": { "asset_id": { "type": "integer", "minimum": 1 } }
-              }
+              "schema": { "$ref": "#/components/schemas/WatchlistAssetSelection" }
             }
           }
         },
-        "responses": { "200": { "description": "Added" } }
+        "responses": {
+          "200": { "description": "Added; data contains asset_id" },
+          "400": { "description": "Invalid, unknown, ambiguous or conflicting asset identity or unavailable product" },
+          "403": { "description": "Token lacks write scope or asset access" }
+        }
       },
       "delete": {
         "summary": "Remove a watchlist item",
@@ -1548,15 +1609,15 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "type": "object",
-                "required": ["asset_id"],
-                "properties": { "asset_id": { "type": "integer", "minimum": 1 } }
-              }
+              "schema": { "$ref": "#/components/schemas/WatchlistAssetSelection" }
             }
           }
         },
-        "responses": { "200": { "description": "Removed" } }
+        "responses": {
+          "200": { "description": "Removed; data contains asset_id" },
+          "400": { "description": "Invalid, unknown, ambiguous or conflicting asset identity or unavailable product" },
+          "403": { "description": "Token lacks write scope or asset access" }
+        }
       }
     },
     "/api/agent/v1/trading/accounts": {

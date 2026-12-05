@@ -6,7 +6,8 @@ from contextlib import contextmanager
 import pytest
 from flask import g
 
-from app.routes.agent_v1 import quick_trade, research, trading_data
+from app.routes.agent_v1 import markets, quick_trade, research, trading_data
+from app.services.market.assets import AssetResolutionError
 from app.utils import agent_auth
 
 
@@ -123,6 +124,91 @@ def test_agent_asset_search_returns_logical_catalog_ids(client, monkeypatch):
 
     assert response.status_code == 200
     assert response.get_json()["data"]["items"][0]["asset_id"] == 41
+
+
+@pytest.mark.parametrize("keyword", ["INJ", ""])
+def test_agent_symbol_search_returns_catalog_products(client, monkeypatch, keyword):
+    product = {"exchange_id": "binance", "market_type": "swap",
+               "instrument_id": "INJUSDT", "settle_currency": "USDT"}
+    item = {"asset_id": 41, "market": "Crypto", "symbol": "INJ/USDT", "products": [product]}
+
+    def search(**kwargs):
+        assert kwargs == {"market": "Crypto", "keyword": keyword, "limit": 20,
+                          "include_products": True, "hot_only": not keyword}
+        return [item, {"asset_id": 42, "market": "Crypto", "symbol": "BTC/USDT"}]
+
+    monkeypatch.setattr(markets, "search_market_assets", search, raising=False)
+    monkeypatch.setattr(agent_auth, "_lookup_token",
+                        lambda _: {**_token(), "instruments": "INJ/USDT"})
+    response = client.get("/api/agent/v1/markets/Crypto/symbols",
+                          query_string={"keyword": keyword}, headers=_headers())
+    assert response.status_code == 200
+    assert response.get_json()["data"] == [item]
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize("body", [{"asset_id": 41}, {"market": "Crypto", "symbol": "inj/usdt"}])
+def test_watchlist_resolves_asset_id_and_legacy_identity(client, monkeypatch, method, body):
+    monkeypatch.setattr(agent_auth, "_reserve_idempotency", lambda *_: ("new", None))
+    monkeypatch.setattr(agent_auth, "_complete_idempotency", lambda *_: None)
+
+    def lookup(**kwargs):
+        expected = {"asset_id": 41} if "asset_id" in body else {"market": "Crypto", "symbol": "INJ/USDT"}
+        assert kwargs == expected
+        return {"asset_id": 41, "market": "Crypto", "symbol": "INJ/USDT"}
+
+    monkeypatch.setattr(research, "get_market_asset", lookup, raising=False)
+    mutations = []
+
+    def save(user_id, *, asset_id):
+        mutations.append((user_id, asset_id))
+        return (True, "success") if method == "POST" else True
+
+    monkeypatch.setattr(research, "add_watchlist_item" if method == "POST" else "remove_watchlist_item", save)
+    response = client.open("/api/agent/v1/research/watchlist", method=method,
+                           json=body, headers=_headers(key="watchlist"))
+    assert response.status_code == 200
+    assert response.get_json()["data"] == {"asset_id": 41}
+    assert mutations == [(7, 41)]
+
+
+@pytest.mark.parametrize(
+    "body,lookup_result,instruments,status,message",
+    [
+        ({"asset_id": True}, None, "*", 400, "market.assetIdRequired"),
+        ({"asset_id": "bad"}, None, "*", 400, "market.assetIdRequired"),
+        ({"asset_id": 2**63}, None, "*", 400, "market.assetIdRequired"),
+        ({"asset_id": 41}, None, "*", 400, "market.assetNotFound"),
+        ({"market": "Crypto", "symbol": "INJ/USDT"}, "ambiguous", "*", 400, "market.assetAmbiguous"),
+        ({"asset_id": 41, "symbol": "BTC/USDT"}, "asset", "*", 400, "market.assetIdentityMismatch"),
+        ({"asset_id": 41}, "asset", "BTC/USDT", 403, "Instrument not allowed: INJ/USDT"),
+        ({"asset_id": 41, "exchange_id": "binance", "market_type": "swap"},
+         "asset", "*", 400, "market.assetProductNotFound"),
+    ],
+)
+def test_watchlist_rejects_bad_identity_before_writing(
+    client, monkeypatch, body, lookup_result, instruments, status, message,
+):
+    monkeypatch.setattr(agent_auth, "_lookup_token", lambda _: {**_token(), "instruments": instruments})
+    monkeypatch.setattr(agent_auth, "_reserve_idempotency", lambda *_: ("new", None))
+    monkeypatch.setattr(agent_auth, "_complete_idempotency", lambda *_: None)
+
+    def lookup(**_):
+        if lookup_result == "ambiguous":
+            raise AssetResolutionError("market.assetAmbiguous")
+        if lookup_result == "asset":
+            return {"asset_id": 41, "market": "Crypto", "symbol": "INJ/USDT"}
+        return None
+
+    monkeypatch.setattr(research, "get_market_asset", lookup, raising=False)
+    monkeypatch.setattr(research, "get_asset_capabilities", lambda _: {"contexts": [
+        {"exchange_id": "binance", "market_type": "spot"},
+        {"exchange_id": "okx", "market_type": "swap"},
+    ]}, raising=False)
+    monkeypatch.setattr(research, "add_watchlist_item", lambda *a, **kw: pytest.fail("invalid request wrote data"))
+    response = client.post("/api/agent/v1/research/watchlist", json=body, headers=_headers(key="watchlist"))
+    assert response.status_code == status
+    assert response.get_json()["message"] == message
 
 
 def test_factor_registry_is_exposed(client):

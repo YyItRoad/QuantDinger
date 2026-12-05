@@ -12,6 +12,7 @@ import sys
 from typing import Any
 
 import httpx
+from pydantic import StrictInt
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -333,7 +334,7 @@ def list_markets() -> Any:
 
 @_tool
 def search_symbols(market: str, keyword: str = "", limit: int = 20) -> Any:
-    """Find symbols in a market."""
+    """Find assets and their listed products. Use asset_id for watchlist changes."""
     limit = max(1, min(100, int(limit)))
     return _get(
         f"/api/agent/v1/markets/{market}/symbols",
@@ -1005,40 +1006,46 @@ def list_watchlist(limit: int = 100, cursor: int = 0) -> Any:
 
 @_tool
 def add_watchlist(
-    market: str,
-    symbol: str,
+    market: str = "",
+    symbol: str = "",
     idempotency_key: str = "",
     name: str = "",
     exchange_id: str = "",
     market_type: str = "",
+    asset_id: StrictInt | None = None,
 ) -> Any:
-    """Add a validated symbol to the watchlist."""
+    """Add a logical asset using asset_id from search_symbols, or an exact market and symbol."""
+    # MCP 只透传身份。目录校验和旧参数解析都在 Agent Gateway，幂等键保持原样。
+    payload = {
+        "market": market, "symbol": symbol, "name": name,
+        "exchange_id": exchange_id, "market_type": market_type,
+    }
+    if asset_id is not None:
+        payload = {"asset_id": asset_id, **{key: value for key, value in payload.items() if value}}
     return _post(
         "/api/agent/v1/research/watchlist",
-        json={
-            "market": market,
-            "symbol": symbol,
-            "name": name,
-            "exchange_id": exchange_id,
-            "market_type": market_type,
-        },
+        json=payload,
         headers=_idempotency_headers(idempotency_key),
     )
 
 
 @_tool
 def remove_watchlist(
-    market: str,
-    symbol: str,
+    market: str = "",
+    symbol: str = "",
     idempotency_key: str = "",
     confirm_remove: bool = False,
+    asset_id: StrictInt | None = None,
 ) -> Any:
-    """Remove a watchlist symbol after confirmation."""
+    """Remove a logical asset by asset_id or exact market and symbol after confirmation."""
     if not confirm_remove:
         return {"error": True, "status": 400, "body": {"message": "confirm_remove=true is required"}}
+    payload = {key: value for key, value in {"market": market, "symbol": symbol}.items() if value}
+    if asset_id is not None:
+        payload["asset_id"] = asset_id
     return _delete(
         "/api/agent/v1/research/watchlist",
-        json={"market": market, "symbol": symbol},
+        json=payload,
         headers=_idempotency_headers(idempotency_key),
     )
 

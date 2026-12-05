@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
+
 from flask import request
 
 from app.services.factors import (
@@ -16,7 +18,12 @@ from app.services.market.watchlist import (
     list_watchlist,
     remove_watchlist_item,
 )
-from app.services.market.assets import search_market_assets
+from app.services.market.assets import (
+    AssetResolutionError,
+    get_asset_capabilities,
+    get_market_asset,
+    search_market_assets,
+)
 from app.services.universe import UniverseError, UniverseService
 from app.services.strategy_v2 import StrategyV2BacktestService
 from app.utils.agent_auth import (
@@ -212,13 +219,70 @@ def search_research_assets():
     return envelope({"items": search_market_assets(market=market, keyword=keyword, limit=limit)})
 
 
+def _watchlist_asset_id(body: dict):
+    """在 Agent Gateway 解析自选身份，供新增和删除共用。"""
+    market = str(body.get("market") or "").strip()
+    symbol = str(body.get("symbol") or "").strip().upper()
+    identity = {"market": market, "symbol": symbol}
+    asset_ids = []
+    for field in ("asset_id", "assetId"):
+        if field not in body:
+            continue
+        value = body[field]
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value.strip()):
+            value = int(value)
+        if type(value) is not int or not 0 < value < 2**63:
+            return None, error(400, "market.assetIdRequired")
+        asset_ids.append(value)
+
+    if asset_ids:
+        if len(set(asset_ids)) != 1:
+            return None, error(400, "market.assetIdentityMismatch")
+        identity = {"asset_id": asset_ids[0]}
+    elif not market or not symbol:
+        return None, error(400, "market.assetIdRequired")
+
+    # 旧调用只允许精确匹配唯一资产。不能用模糊搜索结果替用户选择自选项。
+    try:
+        asset = get_market_asset(**identity)
+    except AssetResolutionError as exc:
+        return None, error(400, str(exc))
+    if not asset:
+        return None, error(400, "market.assetNotFound")
+    if (market and market != asset["market"]) or (symbol and symbol != asset["symbol"]):
+        return None, error(400, "market.assetIdentityMismatch")
+    if not market_allowed(asset["market"]):
+        return None, error(403, f"Market not allowed: {asset['market']}", http=403)
+    if not instrument_allowed(asset["symbol"]):
+        return None, error(403, f"Instrument not allowed: {asset['symbol']}", http=403)
+
+    asset_id = asset["asset_id"]
+    exchange_id = str(body.get("exchange_id") or "").strip().lower()
+    market_type = str(body.get("market_type") or "").strip().lower()
+    if exchange_id or market_type:
+        try:
+            products = get_asset_capabilities(asset_id)["contexts"]
+        except AssetResolutionError as exc:
+            return None, error(400, str(exc))
+        if not any(
+            (not exchange_id or product["exchange_id"] == exchange_id)
+            and (not market_type or product["market_type"] == market_type)
+            for product in products
+        ):
+            return None, error(400, "market.assetProductNotFound")
+    return asset_id, None
+
+
 @agent_v1_bp.route("/research/watchlist", methods=["POST"])
 @agent_required(SCOPE_W)
 def add_research_watchlist():
     body, err = get_json_or_400()
     if err:
         return err
-    asset_id = int(body.get("asset_id") or body.get("assetId") or 0)
+    asset_id, err = _watchlist_asset_id(body)
+    if err:
+        return err
+    # Gateway 装饰器先检查幂等并回放已完成请求；自选服务按用户和资产唯一键落库。
     ok, message = add_watchlist_item(
         current_user_id(),
         asset_id=asset_id,
@@ -234,8 +298,9 @@ def delete_research_watchlist():
     body, err = get_json_or_400()
     if err:
         return err
-    asset_id = int(body.get("asset_id") or body.get("assetId") or 0)
-    if asset_id <= 0:
-        return error(400, "market.assetIdRequired")
+    asset_id, err = _watchlist_asset_id(body)
+    if err:
+        return err
+    # 删除只作用于当前用户；重试由 Gateway 幂等记录回放。
     remove_watchlist_item(current_user_id(), asset_id=asset_id)
     return envelope({"asset_id": asset_id}, message="removed")

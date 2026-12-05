@@ -101,6 +101,38 @@ def test_mcp_tools_are_actually_registered(fresh_module):
     assert registered == set(fresh_module.MCP_TOOL_NAMES)
 
 
+@pytest.mark.parametrize("tool,params,method", [
+    ("add_watchlist", {}, "POST"),
+    ("remove_watchlist", {"confirm_remove": True}, "DELETE"),
+])
+def test_mcp_watchlist_accepts_asset_id_and_preserves_legacy_calls(fresh_module, monkeypatch, tool, params, method):
+    requests = []
+
+    def respond(req):
+        requests.append((req.method, req.url.path, req.headers["Idempotency-Key"], json.loads(req.content)))
+        return httpx.Response(200, json={"code": 0, "data": {"asset_id": 41}})
+
+    with httpx.Client(base_url="http://fixture.test", transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(fresh_module, "_client", client)
+        for identity in ({"asset_id": 41}, {"market": "Crypto", "symbol": "INJ/USDT"}):
+            result = asyncio.run(fresh_module.mcp.call_tool(tool, {**params, **identity, "idempotency_key": "watchlist"}))
+            assert json.loads(result[0].text) == {"asset_id": 41}
+
+    legacy = {"market": "Crypto", "symbol": "INJ/USDT"}
+    if method == "POST":
+        legacy.update(name="", exchange_id="", market_type="")
+    assert requests == [
+        (method, "/api/agent/v1/research/watchlist", "watchlist", {"asset_id": 41}),
+        (method, "/api/agent/v1/research/watchlist", "watchlist", legacy),
+    ]
+
+
+def test_mcp_remove_watchlist_does_not_send_unconfirmed_request(fresh_module, monkeypatch):
+    monkeypatch.setattr(fresh_module, "_delete", lambda *a, **kw: pytest.fail("unconfirmed removal sent"))
+    result = fresh_module.remove_watchlist(asset_id=41, idempotency_key="watchlist")
+    assert result["body"]["message"] == "confirm_remove=true is required"
+
+
 def test_every_tool_has_explicit_risk_annotations(fresh_module):
     from quantdinger_mcp.tool_contract import WRITE_TOOLS, PLAN_WRITE_TOOLS
 

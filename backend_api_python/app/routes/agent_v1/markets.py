@@ -3,11 +3,8 @@ from __future__ import annotations
 
 import math
 
-from app.data.market_symbols_seed import (
-    get_hot_symbols as seed_get_hot_symbols,
-    search_symbols as seed_search_symbols,
-)
 from app.services.kline import KlineService
+from app.services.market.assets import search_market_assets
 from app.services.market_context import CRYPTO_MARKET_TYPES, SUPPORTED_CRYPTO_EXCHANGE_IDS
 from app.utils.agent_auth import (
     SCOPE_R, agent_required, instrument_allowed, market_allowed,
@@ -67,11 +64,12 @@ def market_symbols(market: str):
     keyword = (request.args.get("keyword") or "").strip().upper()
     limit = clip_int(request.args.get("limit"), default=20, lo=1, hi=100)
 
-    if not keyword:
-        out = seed_get_hot_symbols(market=market, limit=limit) or []
-    else:
-        out = seed_search_symbols(market=market, keyword=keyword, limit=limit) or []
-    return envelope(out)
+    # MCP 仍使用同一个 Agent 入口。目录一次返回资产身份和可用产品，不让客户端猜 ID。
+    assets = search_market_assets(
+        market=market, keyword=keyword, limit=limit,
+        include_products=True, hot_only=not keyword,
+    )
+    return envelope([asset for asset in assets if instrument_allowed(asset["symbol"])])
 
 
 @agent_v1_bp.route("/klines", methods=["GET"])

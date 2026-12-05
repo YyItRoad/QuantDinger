@@ -63,6 +63,10 @@ Never place an agent token in prompts, logs, screenshots, source control, or MCP
 
 Every mutating W/B/N/T tool requires a caller-generated `idempotency_key`; retries of the same request must reuse it. `stop_strategy` requires `confirm_stop=true`. `place_quick_order` requires `confirm_order=true`; a live-capable token also requires `confirm_live_trading=true`. Optional `tp_price`, `sl_price`, `trailing_stop_pct`, and `trailing_activation_pct` are forwarded to the shared Quick Trade execution path. Trailing fields are decimal ratios (`0.02` = 2%). Unsupported venue/market combinations and protection on paper orders are rejected before entry. `pending_fill` means protection is not active yet; `failed` requires checking exchange orders before any further action, not repeating the entry. Server-side trading flags, allowlists, and per-order/per-day notional caps still apply.
 
+## 自选管理
+
+自选管理先通过 `search_symbols` 查询资产和产品，取返回的 `asset_id` 调用 `add_watchlist` 或 `remove_watchlist`。删除需要 `confirm_remove=true`。旧版 `market + symbol` 仍可用，必须精确匹配唯一资产。传入交易所和产品类型时会校验可用性，自选只保存资产。详见 [MCP 自选资产兼容修复](../docs/agent/MCP自选资产兼容修复.md)。
+
 ## Strategy API V2 workflow
 
 整仓接管工具要求 `confirm_adoption=true`，复用页面的整仓登记及自动启动；使用 W / `quantdinger.write`，不套用快捷开仓的 T、模拟模式或额度开关。参数与恢复边界见 [MCP 整仓接管](../docs/agent/MCP_POSITION_MANAGEMENT_CN.md)。
