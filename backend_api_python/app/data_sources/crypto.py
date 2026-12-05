@@ -414,7 +414,7 @@ class CryptoDataSource(BaseDataSource):
         
         return normalized
 
-    def get_ticker(self, symbol: str) -> Dict[str, Any]:
+    def get_ticker(self, symbol: str, *, instrument_id: str = "") -> Dict[str, Any]:
         """
         Get the latest ticker from a native exchange public API.
 
@@ -425,6 +425,10 @@ class CryptoDataSource(BaseDataSource):
         """
         if not symbol or not symbol.strip():
             return {'last': 0, 'symbol': symbol}
+
+        # Agent 已核对原生编号。只查这一笔合约，失败时由上层决定是否用同产品 K 线。
+        if instrument_id:
+            return self.exchange.fetch_ticker(symbol, instrument_id=instrument_id)
 
         preferred_exchange = str(
             getattr(self, "_preferred_public_exchange_id", "") or ""
@@ -516,6 +520,7 @@ class CryptoDataSource(BaseDataSource):
         after_time: Optional[int] = None,
         *,
         closed_only: bool = False,
+        instrument_id: str = "",
     ) -> List[Dict[str, Any]]:
         """获取加密货币K线数据"""
         self._clear_last_failure()
@@ -587,7 +592,8 @@ class CryptoDataSource(BaseDataSource):
                     f"({fetch_limit}) and resampling to '{exchange_timeframe}'"
                 )
 
-            symbol_pair = self._symbol_for_scoped_market(symbol)
+            # 指定原生编号时不推断报价币，也不能共享旧代码归一化的失效缓存。
+            symbol_pair = symbol if instrument_id else self._symbol_for_scoped_market(symbol)
 
             if not symbol_pair:
                 self._set_last_failure(
@@ -596,7 +602,7 @@ class CryptoDataSource(BaseDataSource):
                 logger.warning(f"Failed to normalize symbol for K-line: {symbol}")
                 raise _PublicKlineUnavailable
 
-            if self._is_invalid_symbol_cached(symbol_pair):
+            if self._is_invalid_symbol_cached(instrument_id or symbol_pair):
                 self._set_last_failure(
                     f"Symbol not found (cached): {symbol_pair}",
                     symbol=symbol_pair,
@@ -608,6 +614,7 @@ class CryptoDataSource(BaseDataSource):
                 symbol_pair, fetch_exchange_timeframe, fetch_limit,
                 before_time, fetch_qd_timeframe, after_time,
                 **candle_options,
+                **({"instrument_id": instrument_id} if instrument_id else {}),
             )
 
             if not ohlcv:
@@ -726,7 +733,7 @@ class CryptoDataSource(BaseDataSource):
             import traceback
             logger.error(traceback.format_exc())
 
-        if not klines and bool(getattr(self, "_allow_public_fallback", False)):
+        if not klines and not instrument_id and bool(getattr(self, "_allow_public_fallback", False)):
             current_exchange = str(getattr(self.exchange, "id", "") or "").strip().lower()
             fallback_market_type = str(
                 getattr(self, "_scoped_market_type", "") or "spot"
@@ -845,8 +852,10 @@ class CryptoDataSource(BaseDataSource):
         after_time: Optional[int] = None,
         *,
         closed_only: bool = False,
+        instrument_id: str = "",
     ) -> List:
         """获取OHLCV数据（支持分页获取完整数据）"""
+        native_options = {"instrument_id": instrument_id} if instrument_id else {}
         try:
             if before_time:
                 total_seconds = self.calculate_time_range(timeframe, limit)
@@ -970,6 +979,7 @@ class CryptoDataSource(BaseDataSource):
                                     limit=request_limit,
                                     until=end_ms,
                                     **({"closed_only": True} if closed_only else {}),
+                                    **native_options,
                                 )
                             else:
                                 batch = self.exchange.fetch_ohlcv(
@@ -1025,6 +1035,7 @@ class CryptoDataSource(BaseDataSource):
                     return self._fetch_ohlcv_fallback(
                         symbol_pair, exchange_timeframe, limit, before_time, timeframe, after_time,
                         **({"closed_only": True} if closed_only else {}),
+                        **native_options,
                     )
                 # Never attach an old partial page across an unreported gap. Only
                 # validate the returned chart tail, not its extra warmup buffer.
@@ -1091,6 +1102,7 @@ class CryptoDataSource(BaseDataSource):
                 ohlcv = self.exchange.fetch_ohlcv(
                     symbol_pair, exchange_timeframe, limit=safe_limit,
                     **({"closed_only": True} if closed_only and isinstance(self.exchange, NativeCryptoPublicClient) else {}),
+                    **native_options,
                 )
 
             return ohlcv
@@ -1100,7 +1112,7 @@ class CryptoDataSource(BaseDataSource):
             return []
         except Exception as e:
             if _is_symbol_not_found_error(e):
-                self._mark_invalid_symbol(symbol_pair, e)
+                self._mark_invalid_symbol(instrument_id or symbol_pair, e)
                 self._set_last_failure(e, symbol=symbol_pair, timeframe=timeframe)
                 return []
             partial_rows = locals().get("all_ohlcv") or []
@@ -1127,6 +1139,7 @@ class CryptoDataSource(BaseDataSource):
             return self._fetch_ohlcv_fallback(
                 symbol_pair, exchange_timeframe, limit, before_time, timeframe, after_time,
                 **({"closed_only": True} if closed_only else {}),
+                **native_options,
             )
     
     def _fetch_ohlcv_fallback(
@@ -1139,6 +1152,7 @@ class CryptoDataSource(BaseDataSource):
         after_time: Optional[int] = None,
         *,
         closed_only: bool = False,
+        instrument_id: str = "",
     ) -> List:
         """备用获取方法"""
         # An explicit historical window must never be replaced with a recent
@@ -1175,12 +1189,13 @@ class CryptoDataSource(BaseDataSource):
             ohlcv = self.exchange.fetch_ohlcv(
                 symbol_pair, exchange_timeframe, since=since, limit=safe_limit,
                 **({"closed_only": True} if closed_only and isinstance(self.exchange, NativeCryptoPublicClient) else {}),
+                **({"instrument_id": instrument_id} if instrument_id else {}),
             )
             if ohlcv:
                 return ohlcv
         except Exception as e:
             if _is_symbol_not_found_error(e):
-                self._mark_invalid_symbol(symbol_pair, e)
+                self._mark_invalid_symbol(instrument_id or symbol_pair, e)
                 self._set_last_failure(e, symbol=symbol_pair, timeframe=timeframe)
                 return []
             self._set_last_failure(e, symbol=symbol_pair, timeframe=timeframe)
@@ -1192,6 +1207,7 @@ class CryptoDataSource(BaseDataSource):
                 exchange_timeframe,
                 limit=min(int(limit), self._SINGLE_FETCH_HARD_CAP),
                 **({"closed_only": True} if closed_only and isinstance(self.exchange, NativeCryptoPublicClient) else {}),
+                **({"instrument_id": instrument_id} if instrument_id else {}),
             )
             if recent:
                 logger.warning(
@@ -1203,7 +1219,7 @@ class CryptoDataSource(BaseDataSource):
                 return recent
         except Exception as e:
             if _is_symbol_not_found_error(e):
-                self._mark_invalid_symbol(symbol_pair, e)
+                self._mark_invalid_symbol(instrument_id or symbol_pair, e)
             else:
                 logger.error("Recent-candle fallback also failed for %s: %s", symbol_pair, str(e))
             self._set_last_failure(e, symbol=symbol_pair, timeframe=timeframe)

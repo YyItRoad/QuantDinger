@@ -219,6 +219,7 @@ class DataSourceFactory:
         exchange_id: Optional[str] = None,
         market_type: Optional[str] = None,
         closed_only: bool = False,
+        instrument_id: str = "",
     ) -> List[Dict[str, Any]]:
         """
         获取K线数据的便捷方法
@@ -246,6 +247,7 @@ class DataSourceFactory:
             exchange_id=exchange_id,
             market_type=market_type,
             closed_only=closed_only,
+            **({"instrument_id": instrument_id} if instrument_id else {}),
         )
         return rows
 
@@ -262,6 +264,7 @@ class DataSourceFactory:
         exchange_id: Optional[str] = None,
         market_type: Optional[str] = None,
         closed_only: bool = False,
+        instrument_id: str = "",
     ) -> tuple[List[Dict[str, Any]], Optional[MarketDataFailure]]:
         """Fetch K-lines and retain a structured provider failure when rows are empty."""
         m = cls.normalize_market(market or "")
@@ -270,6 +273,8 @@ class DataSourceFactory:
             source = cls._resolve_source(m, exchange_id=exchange_id, market_type=market_type)
             from app.data_sources.crypto import CryptoDataSource
             candle_options = {"closed_only": True} if closed_only and isinstance(source, CryptoDataSource) else {}
+            if instrument_id:
+                candle_options["instrument_id"] = instrument_id
             klines = source.get_kline(symbol, timeframe, limit, before_time, after_time, **candle_options)
 
             if closed_only:
@@ -354,7 +359,10 @@ class DataSourceFactory:
         return cls.get_source(market)
 
     @classmethod
-    def get_ticker(cls, market: str, symbol: str, exchange_id: Optional[str] = None, market_type: Optional[str] = None) -> Dict[str, Any]:
+    def get_ticker(
+        cls, market: str, symbol: str, exchange_id: Optional[str] = None,
+        market_type: Optional[str] = None, *, instrument_id: str = "",
+    ) -> Dict[str, Any]:
         """
         获取实时报价的便捷方法
         
@@ -376,7 +384,7 @@ class DataSourceFactory:
         try:
             assert_fd_available(f"market-data ticker {m}:{symbol}")
             source = cls._resolve_source(m, exchange_id=exchange_id, market_type=market_type)
-            return source.get_ticker(symbol)
+            return source.get_ticker(symbol, **({"instrument_id": instrument_id} if instrument_id else {}))
         except ResourceExhaustedError as e:
             cls._log_limited(
                 "error",

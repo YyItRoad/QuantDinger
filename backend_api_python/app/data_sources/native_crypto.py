@@ -401,8 +401,8 @@ class NativeCryptoPublicClient:
             ]
         raise ValueError(f"Unsupported crypto exchange: {self.id}")
 
-    def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
-        native = self._native_symbol(symbol)
+    def fetch_ticker(self, symbol: str, *, instrument_id: str = "") -> Dict[str, Any]:
+        native = instrument_id or self._native_symbol(symbol)
         canonical = _canonical_symbol(*_symbol_parts(symbol), self.market_type)
         if self.id == "binance":
             host = "https://fapi.binance.com" if self.market_type == "swap" else "https://api.binance.com"
@@ -543,6 +543,8 @@ class NativeCryptoPublicClient:
         limit: int = 300,
         until: Optional[int] = None,
         closed_only: bool = False,
+        *,
+        instrument_id: str = "",
     ) -> List[List[Any]]:
         if timeframe not in self.timeframes:
             raise NativeCryptoAPIError(f"Unsupported timeframe {timeframe} on {self.id}")
@@ -550,7 +552,7 @@ class NativeCryptoPublicClient:
             1,
             min(int(limit or 300), self.ohlcv_page_limit(historical=since is not None)),
         )
-        native = self._native_symbol(symbol)
+        native = instrument_id or self._native_symbol(symbol)
         tf_ms = int(_TIMEFRAME_SECONDS[timeframe] * 1000)
         now_ms = int(time.time() * 1000)
         upper_bound = min(int(until) if until is not None else now_ms, now_ms)

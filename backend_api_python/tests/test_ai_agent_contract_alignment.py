@@ -22,15 +22,21 @@ from app.routes.settings import CONFIG_SCHEMA
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_agent_kline_contract_describes_optional_crypto_product():
+def test_agent_market_data_contract_describes_optional_crypto_product():
     spec = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
-    operation = spec["paths"]["/api/agent/v1/klines"]["get"]
-    params = {parameter["name"]: parameter for parameter in operation["parameters"]}
-    assert operation["x-scope-class"] == "R"
-    assert params["exchange_id"]["required"] is False
-    assert params["market_type"]["required"] is False
-    assert params["market_type"]["schema"]["enum"] == ["spot", "swap"]
-    assert "400" in operation["responses"]
+    shared = spec["components"]["parameters"]
+    for endpoint in ("klines", "price"):
+        operation = spec["paths"][f"/api/agent/v1/{endpoint}"]["get"]
+        fields = [
+            shared[field["$ref"].rsplit("/", 1)[1]] if "$ref" in field else field
+            for field in operation["parameters"]
+        ]
+        params = {field["name"]: field for field in fields}
+        assert operation["x-scope-class"] == "R"
+        assert params["market_type"]["schema"]["enum"] == ["spot", "swap"]
+        assert all(not params[key].get("required") for key in ("exchange_id", "market_type", "asset_id", "instrument_id"))
+        assert "400" in operation["responses"]
+        assert "instrument_id" in operation["responses"]["200"]["description"]
 
 
 def _local_markdown_targets(document: Path) -> set[Path]:

@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import math
+import re
 
+from app.config.data_sources import CryptoPublicConfig
 from app.services.kline import KlineService
 from app.services.market.assets import search_market_assets
-from app.services.market_context import CRYPTO_MARKET_TYPES, SUPPORTED_CRYPTO_EXCHANGE_IDS
+from app.services.market.product_catalog import get_catalog_product
+from app.services.market_context import (
+    CRYPTO_MARKET_TYPES, SUPPORTED_CRYPTO_EXCHANGE_IDS, normalize_exchange_id, parse_crypto_identifier,
+)
 from app.utils.agent_auth import (
     SCOPE_R, agent_required, instrument_allowed, market_allowed,
 )
@@ -72,6 +77,63 @@ def market_symbols(market: str):
     return envelope([asset for asset in assets if instrument_allowed(asset["symbol"])])
 
 
+def _market_data_product(market: str, symbol: str) -> tuple[dict, dict]:
+    """Agent 行情入口共用的产品解析。只读目录，完成身份确认后才请求行情。"""
+    args = request.args
+    if not any(key in args for key in ("exchange_id", "market_type", "asset_id", "instrument_id")):
+        return {}, {}
+
+    exchange_id = normalize_exchange_id(args.get("exchange_id"))
+    market_type = (args.get("market_type") or "").strip().lower()
+    if market.lower() != "crypto" or not exchange_id or not market_type:
+        raise ValueError("exchange_id and market_type must be supplied together for Crypto")
+    if exchange_id not in SUPPORTED_CRYPTO_EXCHANGE_IDS:
+        raise ValueError("Unsupported crypto exchange_id")
+    if market_type not in CRYPTO_MARKET_TYPES:
+        raise ValueError("market_type must be spot or swap")
+    product = {"exchange_id": exchange_id, "market_type": market_type}
+
+    asset_id = 0
+    if "asset_id" in args:
+        value = args["asset_id"].strip()
+        if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) < 2**63:
+            raise ValueError("asset_id must be a positive integer")
+        asset_id = int(value)
+    instrument_id = (args.get("instrument_id") or "").strip()
+    if "instrument_id" in args and not instrument_id:
+        raise ValueError("instrument_id must not be empty")
+
+    canonical, symbol_market_type, symbol_exchange = parse_crypto_identifier(symbol)
+    if symbol_exchange and symbol_exchange != exchange_id:
+        raise ValueError("marketData.cryptoExchangeConflict")
+    pair = symbol.lower().removeprefix("crypto:").split("@", 1)[0]
+    if (symbol_market_type and symbol_market_type != market_type) or (":" in pair and market_type != "swap"):
+        raise ValueError("marketData.cryptoProductConflict")
+    try:
+        row = get_catalog_product(
+            market="Crypto", symbol=canonical, asset_id=asset_id, instrument_id=instrument_id,
+            require_unique=True, **product,
+        )
+    except ValueError:
+        raise
+    except Exception:
+        # 老式交易所查询此前不依赖目录服务。目录故障时只允许它继续读取无身份声明的行情。
+        if asset_id or instrument_id:
+            raise
+        logger.warning("Catalog unavailable for market data on %s:%s", exchange_id, canonical, exc_info=True)
+        return product, {}
+    # 原有指定交易所的请求可以读到目录尚未同步的代码。只有已确认的原生合约才回显来源。
+    if not row or row["api_family"] != market_type or not row["instrument_id"]:
+        if asset_id or instrument_id:
+            raise ValueError("market.assetProductNotFound" if not row else "marketData.exactProductUnsupported")
+        return product, {}
+
+    identity = {key: row[key] for key in (
+        "asset_id", "exchange_id", "market_type", "instrument_id", "settle_currency", "api_family",
+    )}
+    return {"symbol": canonical, "instrument_id": row["instrument_id"], "exact_product": True, **product}, identity
+
+
 @agent_v1_bp.route("/klines", methods=["GET"])
 @agent_required(SCOPE_R)
 def klines():
@@ -84,6 +146,7 @@ def klines():
         before_time        unix seconds (optional, for backwards pagination)
         exchange_id        optional Crypto exchange, paired with market_type
         market_type        optional Crypto product (spot or swap), paired with exchange_id
+        asset_id, instrument_id  optional exact catalog identity
     """
     market = (request.args.get("market") or "").strip()
     symbol = (request.args.get("symbol") or "").strip()
@@ -98,22 +161,6 @@ def klines():
     if not instrument_allowed(symbol):
         return error(403, f"Instrument not allowed: {symbol}", http=403)
 
-    exchange_id = request.args.get("exchange_id")
-    market_type = request.args.get("market_type")
-    product = {}
-    # Agent 和 MCP 共用这一处校验。未传参数的旧调用沿用默认行情路径。
-    # 显式查询必须同时指定交易所和产品，避免只传一项时推断成现货或默认交易所。
-    if exchange_id is not None or market_type is not None:
-        exchange_id = (exchange_id or "").strip().lower()
-        market_type = (market_type or "").strip().lower()
-        if market.lower() != "crypto" or not exchange_id or not market_type:
-            return error(400, "exchange_id and market_type must be supplied together for Crypto")
-        if exchange_id not in SUPPORTED_CRYPTO_EXCHANGE_IDS:
-            return error(400, "Unsupported crypto exchange_id")
-        if market_type not in CRYPTO_MARKET_TYPES:
-            return error(400, "market_type must be spot or swap")
-        product = {"exchange_id": exchange_id, "market_type": market_type}
-
     before_time = None
     if before_raw:
         try:
@@ -122,13 +169,22 @@ def klines():
             return error(400, "before_time must be unix seconds")
 
     try:
+        try:
+            product, identity = _market_data_product(market, symbol)
+        except ValueError as exc:
+            return error(400, str(exc))
+        if product:
+            # 显式产品分支不把不识别的周期静默当成日线。
+            supported_timeframes = {key.lower(): key for key in CryptoPublicConfig.TIMEFRAME_MAP}
+            timeframe = supported_timeframes.get(timeframe.lower())
+            if timeframe is None:
+                return error(400, "Unsupported crypto timeframe")
         rows = _kline_service.get_kline(
             market=market,
-            symbol=symbol,
             timeframe=timeframe,
             limit=limit,
             before_time=before_time,
-            **product,
+            **{"symbol": symbol, **product},
         ) or []
     except Exception as exc:
         logger.error(f"agent_v1/klines failed: {exc}", exc_info=True)
@@ -140,6 +196,8 @@ def klines():
         "timeframe": timeframe,
         "count": len(rows),
         "klines": rows,
+        **identity,
+        **({"source": "exchange_ohlcv"} if identity and rows else {}),
     })
 
 
@@ -156,7 +214,11 @@ def price():
     if not instrument_allowed(symbol):
         return error(403, f"Instrument not allowed: {symbol}", http=403)
     try:
-        quote = _kline_service.get_realtime_price(market=market, symbol=symbol) or {}
+        try:
+            product, identity = _market_data_product(market, symbol)
+        except ValueError as exc:
+            return error(400, str(exc))
+        quote = _kline_service.get_realtime_price(market=market, **{"symbol": symbol, **product}) or {}
         close = float(quote.get("price") or 0)
         if not math.isfinite(close) or close <= 0:
             return error(503, "brokerAccounts.quoteUnavailable", retriable=True, http=503)
@@ -169,6 +231,7 @@ def price():
             "quote_type": "historical" if source == "kline_1d" else "latest_available",
             "timestamp": quote.get("timestamp"),
             "raw": quote,
+            **identity,
         })
     except Exception as exc:
         logger.error(f"agent_v1/price failed: {exc}", exc_info=True)

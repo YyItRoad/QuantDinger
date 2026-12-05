@@ -21,6 +21,25 @@ def test_native_symbol_mapping(exchange_id, market_type, expected):
     assert client._native_symbol("BTC/USDT:USDT") == expected
 
 
+def test_binance_market_data_uses_catalog_contract_id(monkeypatch):
+    client = NativeCryptoPublicClient("binance", "swap")
+    requests = []
+
+    def get(url, params):
+        requests.append((url, params))
+        if url.endswith("/ticker/24hr"):
+            return {"lastPrice": "3793.97", "closeTime": 1796457600000}
+        return [[1796428800000, "3790", "3800", "3780", "3793.97", "12"]]
+
+    monkeypatch.setattr(client, "_get", get)
+    assert client.fetch_ticker("UNRELATED/USDT", instrument_id="XAUUSDT")["last"] == 3793.97
+    assert client.fetch_ohlcv("UNRELATED/USDT", "4h", limit=1, instrument_id="XAUUSDT")[0][4] == 3793.97
+    assert requests == [
+        ("https://fapi.binance.com/fapi/v1/ticker/24hr", {"symbol": "XAUUSDT"}),
+        ("https://fapi.binance.com/fapi/v1/klines", {"symbol": "XAUUSDT", "interval": "4h", "limit": 1}),
+    ]
+
+
 @pytest.mark.parametrize(
     ("exchange_id", "market_type", "payload", "expected_close"),
     [

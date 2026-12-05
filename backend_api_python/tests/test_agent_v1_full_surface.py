@@ -52,6 +52,64 @@ def test_rate_limit_headers_are_returned(client):
     assert response.status_code == 200
     assert response.headers["X-RateLimit-Limit"] == "100"
     assert int(response.headers["X-RateLimit-Remaining"]) == 99
+
+
+@pytest.mark.parametrize("endpoint,method,first_fields", [
+    ("price", "get_realtime_price", {"price": 3793.97, "source": "ticker"}),
+    ("klines", "get_kline", [{"time": 1796428800}, {"time": 1796443200}]),
+])
+def test_agent_market_data_resolves_and_reports_exact_product(client, monkeypatch, endpoint, method, first_fields):
+    product = {
+        "asset_id": 15562, "exchange_id": "binance", "market_type": "swap",
+        "instrument_id": "XAUUSDT", "settle_currency": "USDT", "api_family": "swap",
+    }
+    def catalog(**kwargs):
+        assert kwargs == {
+            "market": "Crypto", "symbol": "XAU/USDT", "exchange_id": "binance",
+            "market_type": "swap", "asset_id": 15562, "instrument_id": "XAUUSDT",
+            "require_unique": True,
+        }
+        return product
+
+    def fetch(**kwargs):
+        assert kwargs["symbol"] == "XAU/USDT"
+        assert kwargs["exchange_id"] == "binance" and kwargs["market_type"] == "swap"
+        assert kwargs["instrument_id"] == "XAUUSDT" and kwargs["exact_product"] is True
+        if endpoint == "klines":
+            assert kwargs["timeframe"] == "4H"
+        return first_fields
+
+    monkeypatch.setattr(markets, "get_catalog_product", catalog, raising=False)
+    monkeypatch.setattr(markets._kline_service, method, fetch)
+    response = client.get(
+        f"/api/agent/v1/{endpoint}", headers=_headers(),
+        query_string={"market": "Crypto", "symbol": "XAU/USDT:USDT", "exchange_id": "binance",
+                      "market_type": "swap", "asset_id": 15562, "instrument_id": "XAUUSDT",
+                      "timeframe": "4h"},
+    )
+    assert response.status_code == 200, response.get_json()
+    result = response.get_json()["data"]
+    assert {key: result[key] for key in product} == product
+    assert result["source"] == ("ticker" if endpoint == "price" else "exchange_ohlcv")
+
+
+@pytest.mark.parametrize("endpoint", ["price", "klines"])
+@pytest.mark.parametrize("query", [
+    {"exchange_id": "binance"},
+    {"exchange_id": "fake", "market_type": "swap"},
+    {"exchange_id": "binance", "market_type": "swap", "asset_id": "0"},
+    {"exchange_id": "binance", "market_type": "swap", "asset_id": "10474"},
+    {"exchange_id": "binance", "market_type": "swap", "instrument_id": "NVDAUSDC"},
+])
+def test_agent_market_data_rejects_mismatched_product_before_fetch(client, monkeypatch, endpoint, query):
+    monkeypatch.setattr(markets, "get_catalog_product", lambda **_: None, raising=False)
+    def unexpected(**_):
+        pytest.fail("market data must not be fetched for an invalid product")
+    monkeypatch.setattr(markets._kline_service, "get_realtime_price", unexpected)
+    monkeypatch.setattr(markets._kline_service, "get_kline", unexpected)
+    response = client.get(f"/api/agent/v1/{endpoint}", headers=_headers(),
+                          query_string={"market": "Crypto", "symbol": "NVDA/USDT", **query})
+    assert response.status_code == 400
     assert int(response.headers["X-RateLimit-Reset"]) > 0
 
 

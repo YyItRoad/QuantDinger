@@ -12,6 +12,20 @@
     { "name": "TradePlans", "description": "Recording-only plans, versions, trade links and reviews." }
   ],
   "components": {
+    "parameters": {
+      "CryptoMarketType": {
+        "in": "query", "name": "market_type", "required": false,
+        "schema": { "type": "string", "enum": ["spot", "swap"] }
+      },
+      "MarketDataAssetId": {
+        "in": "query", "name": "asset_id", "required": false,
+        "schema": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 }
+      },
+      "MarketDataInstrumentId": {
+        "in": "query", "name": "instrument_id", "required": false,
+        "schema": { "type": "string", "minLength": 1 }, "example": "NVDAUSDT"
+      }
+    },
     "securitySchemes": {
       "AgentToken": {
         "type": "http",
@@ -1166,7 +1180,7 @@
     "/api/agent/v1/klines": {
       "get": {
         "summary": "OHLCV bars",
-        "description": "For Crypto, supply exchange_id and market_type together to choose the venue and product. Omitting both retains default routing.",
+        "description": "For Crypto, supply exchange_id and market_type together. Optional asset_id and instrument_id narrow the catalog match. Exact native results include product identity and source. Omitting all product parameters retains default routing.",
         "x-scope-class": "R",
         "parameters": [
           { "in": "query", "name": "market",      "required": true,  "schema": { "type": "string" } },
@@ -1175,23 +1189,34 @@
           { "in": "query", "name": "limit",       "required": false, "schema": { "type": "integer", "default": 300, "maximum": 2000 } },
           { "in": "query", "name": "before_time", "required": false, "schema": { "type": "integer", "description": "unix seconds" } },
           { "in": "query", "name": "exchange_id", "required": false, "schema": { "type": "string" }, "example": "binance" },
-          { "in": "query", "name": "market_type", "required": false, "schema": { "type": "string", "enum": ["spot", "swap"] } }
+          { "$ref": "#/components/parameters/CryptoMarketType" },
+          { "$ref": "#/components/parameters/MarketDataAssetId" },
+          { "$ref": "#/components/parameters/MarketDataInstrumentId" }
         ],
         "responses": {
-          "200": { "description": "OK" },
+          "200": { "description": "Bars. Exact native responses include asset_id, exchange_id, market_type, instrument_id, settle_currency, api_family and source=exchange_ohlcv." },
           "400": { "description": "Invalid market data query or unsupported exchange/product selection" }
         }
       }
     },
     "/api/agent/v1/price": {
       "get": {
-        "summary": "Latest price",
+        "summary": "Latest available price",
+        "description": "Use the same Crypto product parameters as K-lines. An exact native request uses the selected contract's ticker and may fall back to candles for that same contract.",
         "x-scope-class": "R",
         "parameters": [
           { "in": "query", "name": "market", "required": true, "schema": { "type": "string" } },
-          { "in": "query", "name": "symbol", "required": true, "schema": { "type": "string" } }
+          { "in": "query", "name": "symbol", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "exchange_id", "schema": { "type": "string" }, "example": "binance" },
+          { "$ref": "#/components/parameters/CryptoMarketType" },
+          { "$ref": "#/components/parameters/MarketDataAssetId" },
+          { "$ref": "#/components/parameters/MarketDataInstrumentId" }
         ],
-        "responses": { "200": { "description": "OK" } }
+        "responses": {
+          "200": { "description": "Quote and source. Exact native responses also include asset_id, exchange_id, market_type, instrument_id, settle_currency and api_family." },
+          "400": { "description": "Invalid market data query or unsupported exchange/product selection" },
+          "503": { "description": "No quote or candle fallback is available" }
+        }
       }
     },
     "/api/agent/v1/strategies": {

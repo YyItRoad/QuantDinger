@@ -342,6 +342,18 @@ def search_symbols(market: str, keyword: str = "", limit: int = 20) -> Any:
     )
 
 
+def _market_data_product(exchange_id, market_type, asset_id, instrument_id) -> dict[str, Any]:
+    # 保留显式传入的空值以便 Gateway 识别无效输入，缺省字段继续沿用旧调用。
+    return {
+        key: value for key, value in {
+            "exchange_id": exchange_id,
+            "market_type": market_type,
+            "asset_id": asset_id,
+            "instrument_id": instrument_id,
+        }.items() if value is not None
+    }
+
+
 @_tool
 def get_klines(
     market: str,
@@ -351,24 +363,33 @@ def get_klines(
     before_time: int | None = None,
     exchange_id: str | None = None,
     market_type: str | None = None,
+    asset_id: StrictInt | None = None,
+    instrument_id: str | None = None,
 ) -> Any:
-    """Return OHLCV bars. For Crypto, pass exchange_id and market_type (spot or swap) together to select a venue and product."""
+    """Return OHLCV bars. For Crypto, select the venue with exchange_id and market_type (spot or swap). Use asset_id or instrument_id from search_symbols for exact identification."""
     limit = max(1, min(2000, int(limit)))
     params = {"market": market, "symbol": symbol, "timeframe": timeframe, "limit": limit}
     if before_time is not None:
         params["before_time"] = int(before_time)
-    # MCP 只转发调用方提供的字段，Agent Gateway 统一校验参数组合和权限。
-    if exchange_id is not None:
-        params["exchange_id"] = exchange_id
-    if market_type is not None:
-        params["market_type"] = market_type
+    params.update(_market_data_product(exchange_id, market_type, asset_id, instrument_id))
     return _get("/api/agent/v1/klines", params=params)
 
 
 @_tool
-def get_price(market: str, symbol: str) -> Any:
-    """Latest price for a symbol."""
-    return _get("/api/agent/v1/price", params={"market": market, "symbol": symbol})
+def get_price(
+    market: str,
+    symbol: str,
+    exchange_id: str | None = None,
+    market_type: str | None = None,
+    asset_id: StrictInt | None = None,
+    instrument_id: str | None = None,
+) -> Any:
+    """Return the latest available price. For Crypto, use exchange_id and market_type together, with optional asset_id or instrument_id from search_symbols."""
+    return _get(
+        "/api/agent/v1/price",
+        params={"market": market, "symbol": symbol,
+                **_market_data_product(exchange_id, market_type, asset_id, instrument_id)},
+    )
 
 
 @_tool
