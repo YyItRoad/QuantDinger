@@ -1,27 +1,87 @@
-name: Inspect QuantDinger release target
+name: Publish QuantDinger MCP market-data release
 
 on:
   workflow_dispatch:
 
 permissions: {}
 
+concurrency:
+  group: quantdinger-targeted-production-deploy
+  cancel-in-progress: false
+
 jobs:
-  probe:
+  release:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 10
     steps:
-      - uses: appleboy/ssh-action@v1
+      - name: Deploy backend API and MCP only
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 2m
+          command_timeout: 8m
           script: |
-            set -eu
+            set -Eeuo pipefail
             cd /opt/quantdinger
-            stat -c 'Deploy config owner, mode, inode %u:%g %a %d:%i' .env
-            docker inspect -f '{{.Name}} {{.Id}} {{.Config.Image}} {{.State.Health.Status}} {{index .Config.Labels "com.docker.compose.project.config_files"}} {{range .Mounts}}{{if eq .Destination "/app/.env"}}{{.Source}}{{end}}{{end}}' quantdinger-backend quantdinger-mcp quantdinger-frontend quantdinger-trading-worker-1 quantdinger-scheduler-worker
-            docker exec quantdinger-backend stat -c 'Backend config owner, mode, inode %u:%g %a %d:%i' /app/.env
-            command -v setfacl || true
-            docker compose version --short
+            umask 077
+            tag=manual-2a99c57
+            old_tag=manual-254688e
+            repo=ghcr.io/yyitroad
+            backend=$repo/quantdinger-backend
+            mcp=$repo/quantdinger-mcp
+            compose=(docker compose --project-name quantdinger -f docker-compose.ghcr.yml -f docker-compose.discipline-preview.yml -f docker-compose.mcp.ghcr.yml)
+            guarded=(quantdinger-frontend quantdinger-trading-worker-1 quantdinger-scheduler-worker)
+            snapshot() { docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$@"; }
+            before=$(snapshot "${guarded[@]}")
+            for service in backend mcp; do
+              [[ "$(docker inspect -f '{{.Config.Image}}' "quantdinger-$service")" == "$repo/quantdinger-$service:$old_tag" ]]
+              [[ "$(docker inspect -f '{{.State.Health.Status}}' "quantdinger-$service")" == healthy ]]
+            done
+            [[ -f .env && ! -L .env && -w .env && "$(stat -c %a .env)" == 600 ]]
+            [[ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/.env"}}{{.Source}}{{end}}{{end}}' quantdinger-backend)" == /opt/quantdinger/backend.env ]]
+            [[ "$(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/api/community/indicators)" == 401 ]]
+            docker pull "$backend:$tag"
+            docker pull "$mcp:$tag"
+            
+            scratch=$(mktemp -d)
+            trap 'rm -f "$scratch/old" "$scratch/new"; rmdir "$scratch"' EXIT
+            cp .env "$scratch/old"
+            awk -v tag="$tag" '
+              /^[[:space:]]*(export[[:space:]]+)?(BACKEND_TAG|MCP_TAG)[[:space:]]*=/ {next}
+              {print}
+              END {print "BACKEND_TAG=" tag; print "MCP_TAG=" tag}
+            ' "$scratch/old" > "$scratch/new"
+            "${compose[@]}" --env-file "$scratch/new" config --quiet
+            "${compose[@]}" --env-file "$scratch/new" config --format json backend mcp |
+              python3 -c 'import json, sys; s=json.load(sys.stdin)["services"]; assert [s[k]["image"] for k in ("backend", "mcp")] == sys.argv[1:]' "$backend:$tag" "$mcp:$tag"
+            
+            updated_backend=false
+            updated_mcp=false
+            rollback() {
+              status=$?
+              trap - ERR
+              set +e
+              echo "Release check failed. Restoring previous API and MCP tags."
+              cat "$scratch/old" > .env
+              if $updated_backend; then "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 backend; fi
+              if $updated_mcp; then "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 mcp; fi
+              snapshot "${guarded[@]}"
+              exit "$status"
+            }
+            cmp -s "$scratch/old" .env
+            trap rollback ERR
+            cat "$scratch/new" > .env
+            updated_backend=true
+            "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 backend
+            curl -fsS --max-time 6 http://127.0.0.1:5000/api/health >/dev/null
+            [[ "$(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/api/community/indicators)" == 401 ]]
+            updated_mcp=true
+            "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 mcp
+            [[ "$(docker inspect -f '{{.Config.Image}}' quantdinger-backend)" == "$backend:$tag" ]]
+            [[ "$(docker inspect -f '{{.Config.Image}}' quantdinger-mcp)" == "$mcp:$tag" ]]
+            [[ "$(stat -c %a .env)" == 600 ]]
+            [[ "$(snapshot "${guarded[@]}")" == "$before" ]]
+            trap - ERR
+            echo "Verified backend and MCP $tag. Existing frontend, trading worker and scheduler container IDs and start times match preflight."
