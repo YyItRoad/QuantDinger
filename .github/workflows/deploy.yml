@@ -1,127 +1,91 @@
-name: Publish QuantDinger MCP market-data release
+name: Verify QuantDinger MCP market data
 
 on:
   workflow_dispatch:
 
 permissions: {}
 
-concurrency:
-  group: quantdinger-targeted-production-deploy
-  cancel-in-progress: false
-
 jobs:
-  build-api:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 7
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: 2a99c57acac224c23f76f652e3cadffcae9c52ed
-          fetch-depth: 2
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4.5.2
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Package changed API files on the existing production base
-        run: |
-          set -euo pipefail
-          repo=ghcr.io/yyitroad/quantdinger-backend
-          base=$(docker buildx imagetools inspect "$repo:manual-254688e" --format '{{.Manifest.Digest}}')
-          [[ "$base" =~ ^sha256:[a-f0-9]{64}$ ]]
-          context=$(mktemp -d)
-          git diff --exit-code HEAD^ HEAD -- backend_api_python/requirements.lock backend_api_python/requirements.txt backend_api_python/Dockerfile backend_api_python/migrations
-          git archive --format=tar HEAD -- \
-            backend_api_python/app/data_sources/crypto.py \
-            backend_api_python/app/data_sources/factory.py \
-            backend_api_python/app/data_sources/native_crypto.py \
-            backend_api_python/app/routes/agent_v1/markets.py \
-            backend_api_python/app/services/kline.py \
-            backend_api_python/app/services/market/product_catalog.py > "$context/source.tar"
-          test "$(git diff --name-only HEAD^ HEAD -- backend_api_python/app | wc -l)" -eq 6
-          tar -xf "$context/source.tar" -C "$context"
-          rm "$context/source.tar"
-          printf 'FROM %s@%s\nCOPY backend_api_python/app/ /app/app/\nLABEL org.opencontainers.image.revision=2a99c57acac224c23f76f652e3cadffcae9c52ed\n' "$repo" "$base" > "$context/Dockerfile"
-          docker buildx build --platform linux/amd64 -t "$repo:api-2a99c57" --push "$context"
-          docker buildx imagetools inspect "$repo:api-2a99c57" --format '{{.Manifest.Digest}}'
-  release:
-    needs: build-api
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Deploy backend API and MCP only
-        uses: appleboy/ssh-action@v1
+      - uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
-          command_timeout: 8m
+          command_timeout: 5m
           script: |
-            set -Eeuo pipefail
+            set -euo pipefail
             cd /opt/quantdinger
-            umask 077
-            backend_tag=api-2a99c57
-            mcp_tag=manual-2a99c57
-            old_tag=manual-254688e
-            repo=ghcr.io/yyitroad
-            backend=$repo/quantdinger-backend
-            mcp=$repo/quantdinger-mcp
-            compose=(docker compose --project-name quantdinger -f docker-compose.ghcr.yml -f docker-compose.discipline-preview.yml -f docker-compose.mcp.ghcr.yml)
-            guarded=(quantdinger-frontend quantdinger-trading-worker-1 quantdinger-scheduler-worker)
-            snapshot() { docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$@"; }
-            before=$(snapshot "${guarded[@]}")
-            for service in backend mcp; do
-              [[ "$(docker inspect -f '{{.Config.Image}}' "quantdinger-$service")" == "$repo/quantdinger-$service:$old_tag" ]]
-              [[ "$(docker inspect -f '{{.State.Health.Status}}' "quantdinger-$service")" == healthy ]]
-            done
-            [[ -f .env && ! -L .env && -w .env && "$(stat -c %a .env)" == 600 ]]
-            [[ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/.env"}}{{.Source}}{{end}}{{end}}' quantdinger-backend)" == /opt/quantdinger/backend.env ]]
-            [[ "$(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/api/community/indicators)" == 401 ]]
-            timeout 220 docker pull "$backend:$backend_tag"
-            timeout 180 docker pull "$mcp:$mcp_tag"
+            docker inspect -f '{{.Name}} {{.Config.Image}} {{.State.Health.Status}}' quantdinger-backend quantdinger-mcp
+            docker exec -i quantdinger-mcp python - <<'PY'
+            import asyncio
+            import json
+            import os
+            from datetime import timedelta
             
-            scratch=$(mktemp -d)
-            trap 'rm -f "$scratch/old" "$scratch/new"; rmdir "$scratch"' EXIT
-            cp .env "$scratch/old"
-            awk -v backend_tag="$backend_tag" -v mcp_tag="$mcp_tag" '
-              /^[[:space:]]*(export[[:space:]]+)?(BACKEND_TAG|MCP_TAG)[[:space:]]*=/ {next}
-              {print}
-              END {print "BACKEND_TAG=" backend_tag; print "MCP_TAG=" mcp_tag}
-            ' "$scratch/old" > "$scratch/new"
-            "${compose[@]}" --env-file "$scratch/new" config --quiet
-            "${compose[@]}" --env-file "$scratch/new" config --format json backend mcp |
-              python3 -c 'import json, sys; s=json.load(sys.stdin)["services"]; assert [s[k]["image"] for k in ("backend", "mcp")] == sys.argv[1:]' "$backend:$backend_tag" "$mcp:$mcp_tag"
+            import httpx
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
             
-            updated_backend=false
-            updated_mcp=false
-            rollback() {
-              status=$?
-              trap - ERR
-              set +e
-              echo "Release check failed. Restoring previous API and MCP tags."
-              cat "$scratch/old" > .env
-              if $updated_backend; then "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 backend; fi
-              if $updated_mcp; then "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 mcp; fi
-              snapshot "${guarded[@]}"
-              exit "$status"
+            assets = {
+                "NVDA": 10475, "TSLA": 15030, "AAPL": 7179, "GOOGL": 9126, "META": 10076,
+                "AMZN": 7420, "SPY": 14688, "QQQ": 10953, "MSFT": 10216, "AMD": 7388,
+                "XAU": 15562, "XAG": 15538,
             }
-            cmp -s "$scratch/old" .env
-            trap rollback ERR
-            cat "$scratch/new" > .env
-            updated_backend=true
-            "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 backend
-            curl -fsS --max-time 6 http://127.0.0.1:5000/api/health >/dev/null
-            [[ "$(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/api/community/indicators)" == 401 ]]
-            updated_mcp=true
-            "${compose[@]}" up -d --no-deps --pull never --wait --wait-timeout 75 mcp
-            [[ "$(docker inspect -f '{{.Config.Image}}' quantdinger-backend)" == "$backend:$backend_tag" ]]
-            [[ "$(docker inspect -f '{{.Config.Image}}' quantdinger-mcp)" == "$mcp:$mcp_tag" ]]
-            [[ "$(stat -c %a .env)" == 600 ]]
-            [[ "$(snapshot "${guarded[@]}")" == "$before" ]]
-            trap - ERR
-            echo "Verified backend $backend_tag and MCP $mcp_tag. Existing frontend, trading worker and scheduler container IDs and start times match preflight."
+            
+            async def decoded(session, name, args):
+                result = await session.call_tool(name, args)
+                payload = result.structuredContent or json.loads(result.content[0].text)
+                return payload, bool(result.isError)
+            
+            async def verify():
+                url = "http://127.0.0.1:7800/mcp"
+                async with httpx.AsyncClient(headers={"Authorization": "Bearer " + os.environ["QUANTDINGER_MCP_AUTH_TOKEN"]}, timeout=30) as http:
+                    async with streamable_http_client(url, http_client=http) as streams:
+                        async with ClientSession(*streams[:2], read_timeout_seconds=timedelta(seconds=45)) as session:
+                            await session.initialize()
+                            result = await session.list_tools()
+                            schemas = {tool.name: tool.inputSchema["properties"] for tool in result.tools}
+                            for name in ("get_price", "get_klines"):
+                                assert {"exchange_id", "market_type", "asset_id", "instrument_id"} <= schemas[name].keys(), name
+                            for name in ("add_watchlist", "remove_watchlist"):
+                                assert "asset_id" in schemas[name], name
+                            print("Fresh MCP session confirmed all four updated tool schemas.", flush=True)
+                            invalid, flagged = await decoded(session, "get_price", {
+                                "market": "Crypto", "symbol": "NVDA/USDT", "exchange_id": "invalid-release-check", "market_type": "swap",
+                            })
+                            assert flagged and invalid.get("status") == 400, invalid.get("status")
+                            async def check(s, asset):
+                                symbol = s + "/USDT"
+                                scope = {
+                                    "market": "Crypto", "symbol": symbol, "exchange_id": "binance", "market_type": "swap",
+                                    "asset_id": asset, "instrument_id": s + "USDT",
+                                }
+                                bars, b_err = await decoded(session, "get_klines", {**scope, "timeframe": "4h", "limit": 3})
+                                quote, q_err = await decoded(session, "get_price", scope)
+                                for label, payload, failed in (("klines", bars, b_err), ("price", quote, q_err)):
+                                    assert not failed, (s, label, payload.get("status"), payload.get("body", {}).get("message"))
+                                    assert all(payload.get(k) == v for k, v in scope.items()), (s, label, "identity mismatch")
+                                    assert payload["settle_currency"] == "USDT", (s, label)
+                                ts = [b["time"] for b in bars["klines"]]
+                                assert bars["timeframe"] == "4H" and bars["source"] == "exchange_ohlcv" and len(ts) == 3, s
+                                assert all(y-x == 14400 for x, y in zip(ts, ts[1:])), s
+                                assert quote["price"] > 0 and quote["timestamp"], s
+                                print(s, scope["instrument_id"], bars["count"], quote["source"], flush=True)
+                            items = list(assets.items())
+                            results = []
+                            for start in range(0, len(items), 3):
+                                results.extend(await asyncio.gather(*(check(*item) for item in items[start:start+3]), return_exceptions=True))
+                            failures = [str(result) for result in results if isinstance(result, Exception)]
+                            for failure in failures:
+                                print("Failed:",failure,flush=True)
+                            if failures:
+                                raise SystemExit(1)
+                            print("Verified 12 contracts and rejection of an invalid venue.", flush=True)
+            
+            asyncio.run(verify())
+            PY
