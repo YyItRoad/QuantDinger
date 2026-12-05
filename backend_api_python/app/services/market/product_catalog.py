@@ -7,7 +7,7 @@ from typing import Any
 
 from app.services.live_trading.capabilities import supports_equity_product
 from app.services.market.instrument_products import PRODUCT_CRYPTO
-from app.services.market.assets import resolve_runtime_instrument
+from app.services.market.assets import AssetResolutionError, resolve_runtime_instrument
 from app.utils.db import get_db_connection
 
 
@@ -18,6 +18,8 @@ def get_catalog_product(
     exchange_id: str = "",
     market_type: str = "",
     instrument_id: str = "",
+    asset_id: int = 0,
+    require_unique: bool = False,
 ) -> dict[str, Any] | None:
     clauses = ["market = ?", "UPPER(symbol) = UPPER(?)", "is_active = 1"]
     params: list[Any] = [str(market or "").strip(), str(symbol or "").strip()]
@@ -30,6 +32,11 @@ def get_catalog_product(
     if instrument_id:
         clauses.append("UPPER(instrument_id) = UPPER(?)")
         params.append(str(instrument_id).strip())
+    if asset_id:
+        clauses.append("asset_id = ?")
+        params.append(asset_id)
+    # 行情精确查询拒绝同一范围内的多笔产品。旧调用继续取最近同步的一笔。
+    params.append(2 if require_unique else 1)
 
     with get_db_connection() as db:
         cur = db.cursor()
@@ -42,15 +49,17 @@ def get_catalog_product(
             FROM qd_market_symbols
             WHERE {' AND '.join(clauses)}
             ORDER BY metadata_updated_at DESC NULLS LAST, id DESC
-            LIMIT 1
+            LIMIT ?
             """,
             tuple(params),
         )
-        row = cur.fetchone()
+        rows = cur.fetchall()
         cur.close()
-    if not row:
+    if len(rows) > 1:
+        raise AssetResolutionError("market.assetProductAmbiguous")
+    if not rows:
         return None
-    result = dict(row)
+    result = dict(rows[0])
     result["product_meta"] = _json_object(result.get("product_meta"))
     return result
 

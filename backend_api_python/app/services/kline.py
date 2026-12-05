@@ -32,6 +32,8 @@ class KlineService:
         exchange_id: Optional[str] = None,
         market_type: Optional[str] = None,
         instrument_id: Optional[str] = None,
+        *,
+        exact_product: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         获取K线数据
@@ -61,6 +63,8 @@ class KlineService:
         mt_key = (market_type or "").strip().lower()
         if not before_time:
             native_key = (instrument_id or "").strip()
+            if exact_product:
+                native_key = f"exact:{native_key}"
             cache_key = f"kline:{normalized_market}:{ex_key}:{mt_key}:{native_key}:{symbol}:{timeframe}:{limit}"
             latest_key = (
                 f"kline:latest:{normalized_market}:{ex_key}:{mt_key}:{native_key}:"
@@ -74,7 +78,8 @@ class KlineService:
         
         klines = None
         catalog_product = None
-        if normalized_market == "Crypto" and ex_key and mt_key:
+        # 精确产品由 Agent 核验过目录，直接走绑定交易所的原生行情和独立缓存。
+        if not exact_product and normalized_market == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -96,7 +101,7 @@ class KlineService:
                     limit=limit,
                     before_time=before_time,
                 )
-        if normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
+        if not exact_product and normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
             try:
                 product = catalog_product or get_catalog_product(
                     market="Crypto",
@@ -115,7 +120,8 @@ class KlineService:
                     before_time=before_time,
                 )
         if (
-            not klines
+            not exact_product
+            and not klines
             and
             normalized_market == "Crypto"
             and effective_ex_key == "gate"
@@ -141,6 +147,7 @@ class KlineService:
                 before_time=before_time,
                 exchange_id=exchange_id,
                 market_type=market_type,
+                **({"instrument_id": instrument_id} if exact_product else {}),
             )
         
         if klines and not before_time:
@@ -165,6 +172,8 @@ class KlineService:
         exchange_id: Optional[str] = None,
         market_type: Optional[str] = None,
         instrument_id: Optional[str] = None,
+        *,
+        exact_product: bool = False,
     ) -> Dict[str, Any]:
         """
         获取实时价格（优先使用 ticker API，降级使用分钟 K 线）
@@ -189,6 +198,8 @@ class KlineService:
         ex_key = (exchange_id or "").strip().lower()
         mt_key = (market_type or "").strip().lower()
         native_key = (instrument_id or "").strip()
+        if exact_product:
+            native_key = f"exact:{native_key}"
         cache_key = f"realtime_price:{market}:{ex_key}:{mt_key}:{native_key}:{symbol}"
         
         if not force_refresh:
@@ -208,7 +219,7 @@ class KlineService:
         }
         
         catalog_product = None
-        if DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
+        if not exact_product and DataSourceFactory.normalize_market(market or "") == "Crypto" and ex_key and mt_key:
             try:
                 catalog_product = get_catalog_product(
                     market="Crypto",
@@ -225,7 +236,8 @@ class KlineService:
             ticker = None
             if api_family not in {"reality", "stock"}:
                 ticker = DataSourceFactory.get_ticker(
-                    market, symbol, exchange_id=exchange_id, market_type=market_type
+                    market, symbol, exchange_id=exchange_id, market_type=market_type,
+                    **({"instrument_id": instrument_id} if exact_product else {}),
                 )
             if ticker and ticker.get('last', 0) > 0:
                 result = {
@@ -253,6 +265,7 @@ class KlineService:
                 exchange_id=exchange_id,
                 market_type=market_type,
                 instrument_id=instrument_id,
+                **({"exact_product": True} if exact_product else {}),
             )
             if klines and len(klines) > 0:
                 latest = klines[-1]
@@ -287,6 +300,7 @@ class KlineService:
                 exchange_id=exchange_id,
                 market_type=market_type,
                 instrument_id=instrument_id,
+                **({"exact_product": True} if exact_product else {}),
             )
             if klines and len(klines) > 0:
                 latest = klines[-1]

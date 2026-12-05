@@ -22,6 +22,7 @@ def test_agent_klines_preserves_explicit_product_and_legacy_routing(monkeypatch,
 
     fetch = Mock(return_value=bars)
     monkeypatch.setattr(markets._kline_service, "get_kline", fetch)
+    monkeypatch.setattr(markets, "get_catalog_product", lambda **_: None)
     query = {"market": "Crypto", "symbol": symbol, "timeframe": "1H", "limit": 2, **product}
     with Flask(__name__).test_request_context(
         "/api/agent/v1/klines", query_string={**query, "before_time": 10800}
@@ -79,6 +80,44 @@ def test_agent_klines_keeps_allowlists_for_explicit_products(monkeypatch, allowl
 
     assert status == 403
     fetch.assert_not_called()
+
+
+def test_agent_price_falls_back_to_same_binance_contract(monkeypatch):
+    from app.data_sources.native_crypto import NativeCryptoPublicClient
+    from app.routes.agent_v1 import markets
+
+    monkeypatch.setattr(markets, "get_catalog_product", lambda **_: {
+        "asset_id": 15538, "exchange_id": "binance", "market_type": "swap",
+        "instrument_id": "XAGUSDT", "settle_currency": "USDT", "api_family": "swap",
+    })
+    monkeypatch.setattr(markets._kline_service.cache, "get", lambda *_: None)
+    monkeypatch.setattr(markets._kline_service.cache, "set", lambda *_: None)
+    requests = []
+
+    def get(self, url, params):
+        assert self.id == "binance" and self.market_type == "swap"
+        requests.append((url.split("/")[-1], params["symbol"]))
+        if url.endswith("/ticker/24hr"):
+            raise RuntimeError("Ticker unavailable")
+        assert params["interval"] == "1m"
+        return [[1796457600000, "46.10", "46.27", "46.09", "46.18", "12"]]
+
+    monkeypatch.setattr(NativeCryptoPublicClient, "_get", get)
+    with Flask(__name__).test_request_context(
+        "/api/agent/v1/price",
+        query_string={"market": "Crypto", "symbol": "XAG/USDT", "exchange_id": "binance",
+                      "market_type": "swap", "asset_id": 15538},
+    ):
+        g.agent_token = {"markets": "*", "instruments": "*"}
+        response, status = unwrap(markets.price)()
+
+    assert status == 200
+    assert requests == [("24hr", "XAGUSDT"), ("klines", "XAGUSDT")]
+    quote = response.get_json()["data"]
+    assert (quote["price"], quote["source"], quote["timestamp"]) == (46.18, "kline_1m", 1796457600)
+    assert (quote["exchange_id"], quote["instrument_id"], quote["settle_currency"]) == (
+        "binance", "XAGUSDT", "USDT",
+    )
 
 
 def _call_route(monkeypatch, query):

@@ -43,7 +43,11 @@ def test_gateway_tools_do_not_advertise_an_inferred_result_wrapper(fresh_module)
     assert all(tool.outputSchema is None for tool in tools)
 
 
-@pytest.mark.parametrize("product", [{}, {"exchange_id": "binance", "market_type": "swap"}])
+@pytest.mark.parametrize("product", [
+    {},
+    {"exchange_id": "binance", "market_type": "swap"},
+    {"exchange_id": "binance", "market_type": "swap", "asset_id": 15562, "instrument_id": "XAUUSDT"},
+])
 def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monkeypatch, product):
     gateway = Mock(return_value={"count": 0, "klines": []})
     monkeypatch.setattr(fresh_module, "_get", gateway)
@@ -54,6 +58,21 @@ def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monk
     result = asyncio.run(fresh_module.mcp.call_tool("get_klines", args))
     gateway.assert_called_once_with("/api/agent/v1/klines", params=args)
     assert json.loads(result[0].text) == {"count": 0, "klines": []}
+
+
+def test_get_price_advertises_and_forwards_exact_product(fresh_module, monkeypatch):
+    gateway = Mock(return_value={"price": 3793.97, "exchange_id": "binance", "instrument_id": "XAUUSDT"})
+    monkeypatch.setattr(fresh_module, "_get", gateway)
+    args = {
+        "market": "Crypto", "symbol": "XAU/USDT", "exchange_id": "binance",
+        "market_type": "swap", "asset_id": 15562, "instrument_id": "XAUUSDT",
+    }
+    tool = next(tool for tool in asyncio.run(fresh_module.mcp.list_tools()) if tool.name == "get_price")
+    assert set(tool.inputSchema["properties"]) == set(args)
+    assert set(tool.inputSchema["required"]) == {"market", "symbol"}
+    result = asyncio.run(fresh_module.mcp.call_tool("get_price", args))
+    gateway.assert_called_once_with("/api/agent/v1/price", params=args)
+    assert json.loads(result[0].text) == gateway.return_value
 
 
 @pytest.mark.parametrize("body", [{"strategy_id": 1}, {"items": [], "pagination": {"total": 0}}])

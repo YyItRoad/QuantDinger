@@ -67,6 +67,10 @@ Every mutating W/B/N/T tool requires a caller-generated `idempotency_key`; retri
 
 自选管理先通过 `search_symbols` 查询资产和产品，取返回的 `asset_id` 调用 `add_watchlist` 或 `remove_watchlist`。删除需要 `confirm_remove=true`。旧版 `market + symbol` 仍可用，必须精确匹配唯一资产。传入交易所和产品类型时会校验可用性，自选只保存资产。详见 [MCP 自选资产兼容修复](../docs/agent/MCP自选资产兼容修复.md)。
 
+## 查询指定交易产品的行情
+
+`get_klines` 和 `get_price` 共用产品参数。查币安 U 本位合约时传 `market=Crypto`、`symbol=NVDA/USDT`、`exchange_id=binance`、`market_type=swap`。可从搜索结果附带 `asset_id` 和交易所的 `instrument_id`，系统会拒绝不一致或有歧义的查询。响应中的 `exchange_id`、`market_type`、`instrument_id`、`settle_currency` 和 `source` 可用于回查来源。报价回退可能使用同合约的分钟线或日线，以 `source` 和 `quote_type` 为准。旧方式继续走默认行情路由。
+
 ## Strategy API V2 workflow
 
 整仓接管工具要求 `confirm_adoption=true`，复用页面的整仓登记及自动启动；使用 W / `quantdinger.write`，不套用快捷开仓的 T、模拟模式或额度开关。参数与恢复边界见 [MCP 整仓接管](../docs/agent/MCP_POSITION_MANAGEMENT_CN.md)。
