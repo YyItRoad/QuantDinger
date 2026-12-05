@@ -39,6 +39,17 @@ def test_agent_market_data_contract_describes_optional_crypto_product():
         assert "instrument_id" in operation["responses"]["200"]["description"]
 
 
+def test_universe_member_catalog_metadata_is_optional_in_openapi():
+    spec = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
+    operation = spec["paths"]["/api/agent/v1/research/universes/{universe_id}/members"]["get"]
+    schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert schema["properties"]["data"]["properties"]["items"]["items"]["$ref"].endswith("/UniverseMember")
+    member = spec["components"]["schemas"]["UniverseMember"]
+    assert member["properties"]["asset_id"]["type"] == "integer"
+    assert member["properties"]["products"]["items"]["$ref"].endswith("/MarketDataProduct")
+    assert not {"asset_id", "products"}.intersection(member.get("required", []))
+
+
 def _local_markdown_targets(document: Path) -> set[Path]:
     text = document.read_text(encoding="utf-8")
     targets: set[Path] = set()

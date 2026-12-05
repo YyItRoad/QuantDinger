@@ -507,7 +507,9 @@ class UniverseService:
             "code": str(universe.get("code") or ""),
         }
 
-    def resolve_members(self, user_id: int, universe_id: int, *, as_of: Any = None) -> list[dict]:
+    def resolve_members(
+        self, user_id: int, universe_id: int, *, as_of: Any = None, include_asset_ids: bool = False,
+    ) -> list[dict]:
         as_of_date = parse_as_of(as_of)
         with get_db_connection() as db:
             universe = self._get_visible_universe(db, user_id, universe_id)
@@ -546,7 +548,12 @@ class UniverseService:
                 )
             rows = cur.fetchall() or []
             cur.close()
-        return [_serialize_member(row) for row in rows]
+        members = [_serialize_member(row) for row in rows]
+        # Agent 需要自选绑定的资产 ID。其他入口继续使用既有成员结构。
+        if include_asset_ids and universe.get("universe_type") == "watchlist":
+            for member, row in zip(members, rows):
+                member["asset_id"] = int(row["asset_id"])
+        return members
 
     def _resolve_system_members(self, universe_id: int, *, as_of: Any = None) -> list[dict]:
         as_of_date = parse_as_of(as_of)

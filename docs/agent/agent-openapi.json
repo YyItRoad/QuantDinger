@@ -82,6 +82,36 @@
           }
         }
       },
+      "UniverseMember": {
+        "type": "object",
+        "properties": {
+          "market": { "type": "string" },
+          "symbol": { "type": "string" },
+          "name": { "type": "string" },
+          "exchange_id": { "type": "string", "description": "Exchange bound to the member, when present." },
+          "market_type": { "type": "string" },
+          "instrument_id": { "type": "string" },
+          "settle_currency": { "type": "string" },
+          "asset_id": { "type": "integer", "minimum": 1, "description": "Logical asset ID for watchlist members." },
+          "products": {
+            "type": "array",
+            "description": "Active catalog products for a watchlist member. These entries do not bind a product to the universe.",
+            "items": { "$ref": "#/components/schemas/MarketDataProduct" }
+          }
+        }
+      },
+      "MarketDataProduct": {
+        "type": "object",
+        "required": ["exchange_id", "market_type", "instrument_id", "settle_currency", "product_type", "api_family"],
+        "properties": {
+          "exchange_id": { "type": "string" },
+          "market_type": { "type": "string" },
+          "instrument_id": { "type": "string" },
+          "settle_currency": { "type": "string" },
+          "product_type": { "type": "string" },
+          "api_family": { "type": "string" }
+        }
+      },
       "PositionManagementAdoptionError": {
         "allOf": [
           {
@@ -1509,7 +1539,19 @@
           { "in": "query", "name": "limit", "required": false, "schema": { "type": "integer", "maximum": 500 } },
           { "in": "query", "name": "cursor", "required": false, "schema": { "type": "integer" } }
         ],
-        "responses": { "200": { "description": "OK" } }
+        "responses": {
+          "200": {
+            "description": "Resolved members with cursor pagination.",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": { "data": { "type": "object", "properties": {
+                "items": { "type": "array", "items": { "$ref": "#/components/schemas/UniverseMember" } },
+                "total": { "type": "integer" },
+                "next_cursor": { "type": "integer", "nullable": true }
+              } } }
+            } } }
+          }
+        }
       }
     },
     "/api/agent/v1/research/factors": {

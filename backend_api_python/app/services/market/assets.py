@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from app.services.market.instrument_products import PRODUCT_CRYPTO
 from app.services.market.names import normalize_catalog_keyword, search_condition
@@ -198,22 +198,7 @@ def search_market_assets(
                 if re.fullmatch(r'\d{5}\.HK', canonical):
                     asset['symbol'] = canonical[:-3]
         asset_ids = [int(asset["asset_id"]) for asset in assets if asset]
-        products_by_asset: dict[int, list[dict[str, Any]]] = {asset_id: [] for asset_id in asset_ids}
-        if asset_ids:
-            placeholders = ",".join("?" for _ in asset_ids)
-            cur.execute(
-                f"""
-                SELECT asset_id, exchange AS exchange_id, market_type, instrument_id,
-                       settle_currency, product_type, api_family, product_meta
-                FROM qd_market_symbols
-                WHERE asset_id IN ({placeholders}) AND is_active = 1
-                ORDER BY asset_id, exchange, market_type, instrument_id
-                """,
-                tuple(asset_ids),
-            )
-            for row in cur.fetchall() or []:
-                product = normalize_product_row(row)
-                products_by_asset.setdefault(int(product["asset_id"]), []).append(product)
+        products_by_asset = _load_products_by_asset(cur, asset_ids)
         cur.close()
 
     output: list[dict[str, Any]] = []
@@ -226,14 +211,52 @@ def search_market_assets(
         asset["product_count"] = len(products)
         if include_products:
             # 公开产品身份字段，避免把整份交易产品内部元数据作为 MCP 契约。
-            fields = ("exchange_id", "market_type", "instrument_id", "settle_currency", "product_type", "api_family")
-            asset["products"] = [{field: product[field] for field in fields} for product in products]
+            asset["products"] = [_public_product(product) for product in products]
         if normalized_market == 'Futures':
             asset['expiry'] = min((p['product_meta'].get('expiry', '') for p in products if p['product_meta'].get('expiry')), default='')
         output.append(asset)
     if normalized_market == 'Futures':
         output.sort(key=lambda item: (item.get('expiry', ''), item['symbol']))
     return output
+
+
+def _public_product(product: dict[str, Any]) -> dict[str, Any]:
+    fields = ("exchange_id", "market_type", "instrument_id", "settle_currency", "product_type", "api_family")
+    return {field: product[field] for field in fields}
+
+
+def _load_products_by_asset(cur, asset_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    products_by_asset: dict[int, list[dict[str, Any]]] = {asset_id: [] for asset_id in asset_ids}
+    if asset_ids:
+        placeholders = ",".join("?" for _ in asset_ids)
+        cur.execute(
+            f"""
+            SELECT asset_id, exchange AS exchange_id, market_type, instrument_id,
+                   settle_currency, product_type, api_family, product_meta
+            FROM qd_market_symbols
+            WHERE asset_id IN ({placeholders}) AND is_active = 1
+            ORDER BY asset_id, exchange, market_type, instrument_id
+            """,
+            tuple(asset_ids),
+        )
+        for row in cur.fetchall() or []:
+            product = normalize_product_row(row)
+            products_by_asset.setdefault(int(product["asset_id"]), []).append(product)
+    return products_by_asset
+
+
+def list_public_products_by_asset(asset_ids: Iterable[int]) -> dict[int, list[dict[str, Any]]]:
+    """Agent 标的池分页后按资产 ID 批量读取公开产品，只返回目录中的有效产品。"""
+    ids = list(dict.fromkeys(asset_ids))
+    if not ids:
+        return {}
+    with get_db_connection() as db:
+        cur = db.cursor()
+        try:
+            products = _load_products_by_asset(cur, ids)
+        finally:
+            cur.close()
+    return {asset_id: [_public_product(product) for product in rows] for asset_id, rows in products.items()}
 
 
 def get_asset_capabilities(asset_id: int, *, exchange_id: str = "") -> dict[str, Any]:

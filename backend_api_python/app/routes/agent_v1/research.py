@@ -22,6 +22,7 @@ from app.services.market.assets import (
     AssetResolutionError,
     get_asset_capabilities,
     get_market_asset,
+    list_public_products_by_asset,
     search_market_assets,
 )
 from app.services.universe import UniverseError, UniverseService
@@ -101,12 +102,18 @@ def list_research_universe_members(universe_id: int):
             current_user_id(),
             universe_id,
             as_of=request.args.get("as_of"),
+            include_asset_ids=True,
         )
     except UniverseError as exc:
         return error(exc.status_code, exc.code, http=exc.status_code)
     limit = clip_int(request.args.get("limit"), default=200, lo=1, hi=500)
     cursor = clip_int(request.args.get("cursor"), default=0, lo=0, hi=1_000_000)
     items = rows[cursor:cursor + limit]
+    # 产品按当前页的资产身份读取，顶层字段继续只表示标的池实际绑定。
+    products = list_public_products_by_asset(item["asset_id"] for item in items if "asset_id" in item)
+    for item in items:
+        if "asset_id" in item:
+            item["products"] = products[item["asset_id"]]
     next_cursor = cursor + len(items) if cursor + len(items) < len(rows) else None
     return envelope({"items": items, "next_cursor": next_cursor, "total": len(rows)})
 
