@@ -158,6 +158,13 @@ def _operation(route):
         result['description'] += (' Once a symbol is selected, instrument identity cannot change in revisions. '
                                   'A title-only draft may select its instrument for the first time. '
                                   'Analysis references must match the plan instrument when identity fields are known.')
+    if route['id'] == 'set_trade_plan_state':
+        result['description'] += (
+            ' Allowed transitions: draft to observing or cancelled, and observing to draft, cancelled or completed. '
+            'Entering observing requires a complete decision card. Completed, cancelled and expired plans are terminal. '
+            'Research can end regardless of trade status. Trade records and reviews remain writable under their normal rules.'
+        )
+        result['responses']['422']['description'] = 'Invalid lifecycle transition or incomplete decision card'
     if write:
         result['parameters'].append({'name': 'Idempotency-Key', 'in': 'header', 'required': True,
             'schema': {'type': 'string', 'maxLength': 120},

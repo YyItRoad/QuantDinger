@@ -1,5 +1,6 @@
 """Real PostgreSQL checks for frozen versions, source ownership and review snapshots."""
 from copy import deepcopy
+from datetime import timedelta
 from uuid import uuid4
 import pytest
 from psycopg2.extras import RealDictCursor
@@ -48,28 +49,62 @@ def assessment():
     return {'market_judgment':{'value':'matches','reason':'structure held'},'strategy_rules':{'value':'applicable','reason':'rules explicit'},'execution':{'value':'deviated','reason':'execution difference'},'improvement':'wait for confirmation'}
 
 
-def test_frozen_basis_closed_returns_and_review_history(full_app):
-    client,admin,headers,pid,read,write=setup_plan(full_app)
-    attempt=read()['attempts'][0];snapshot=read()['snapshot']
-    write('versions',snapshot={**snapshot,'risk_inputs':{**snapshot['risk_inputs'],'quantity':'10'}},change_reason='larger future reference')
-    assert read()['checks']['one_r']=='50'
-    assert read()['attempts'][0]['risk_snapshot']['one_r']=='10'
-    link(read,write,seed(admin));row=link(read,write,seed(admin,'close_long',price='110'))
-    summary=row['attempts'][0]['summary']
-    assert summary['trade_status']=='closed' and summary['pretrade_evidence']=='verified'
-    assert float(summary['net_profit'])==18 and float(summary['net_r'])==1.8
-    write('reviews',attempt_id=attempt['id'],assessment=assessment(),change_reason='initial review')
-    old=deepcopy(read()['attempts'][0]['reviews'][0])
-    assert old['evidence_snapshot']['version_no']==1
-    active=read()['attempts'][0]['links'][0]
-    write('links/revoke',attempt_id=attempt['id'],link_id=active['id'],reason='correct mistaken allocation')
-    assert read()['attempts'][0]['summary']['trade_status']=='unknown'
-    assert read()['attempts'][0]['reviews'][0]==old
-    write('reviews',attempt_id=attempt['id'],assessment=assessment(),change_reason='updated evidence')
-    assert [r['review_no'] for r in read()['attempts'][0]['reviews']]==[2,1]
+@pytest.mark.parametrize('terminal', ['completed', 'cancelled'])
+def test_frozen_basis_closed_returns_and_review_history(full_app, terminal):
+    client, admin, headers, pid, read, write = setup_plan(full_app)
+    original = read()
+    attempt = original['attempts'][0]
+    snapshot = original['snapshot']
+    revised = write(
+        'versions', snapshot={**snapshot, 'risk_inputs': {**snapshot['risk_inputs'], 'quantity': '10'}},
+        change_reason='larger future reference',
+    )
+    assert revised['checks']['one_r'] == '50'
+    assert revised['attempts'][0]['risk_snapshot']['one_r'] == '10'
+    write('state', lifecycle='observing', reason='decision card ready')
+    opening_id = seed(admin)
+    link(read, write, opening_id)
+    write('reviews', attempt_id=attempt['id'], assessment=assessment(), change_reason='stage review')
+    before = read()
+    stage = before['attempts'][0]['reviews'][0]
+    versions_url = f'/api/trade-plans/{pid}/versions'
+    versions = client.get(versions_url, headers=headers).get_json()['data']
+    terminal_row = write('state', lifecycle=terminal, reason='research window ended')
+    assert terminal_row['effective_lifecycle'] == terminal
+    assert terminal_row['trade_status'] == 'holding'
+    assert terminal_row['attempts'] == before['attempts']
+    assert terminal_row['events'][:-1] == before['events']
+    assert terminal_row['events'][-1]['payload'] == {
+        'from': 'observing', 'to': terminal, 'reason': 'research window ended',
+    }
+    assert terminal_row['current_version_id'] == before['current_version_id']
+    assert terminal_row['row_revision'] == before['row_revision'] + 1
+    assert client.get(versions_url, headers=headers).get_json()['data'] == versions
+    opening = before['attempts'][0]['links'][0]
+    write('links/refresh', attempt_id=attempt['id'], link_id=opening['id'], reason='verify opening after research')
+    row = link(read, write, seed(admin, 'close_long', price='110'))
+    assert row['effective_lifecycle'] == terminal
+    summary = row['attempts'][0]['summary']
+    assert summary['trade_status'] == 'closed' and summary['pretrade_evidence'] == 'verified'
+    assert float(summary['net_profit']) == 18 and float(summary['net_r']) == 1.8
+    reviewed = write('reviews', attempt_id=attempt['id'], assessment=assessment(), change_reason='closed review')
+    closed_review = reviewed['attempts'][0]['reviews'][0]
+    assert closed_review['evidence_snapshot']['version_no'] == 1
+    opening_links = [item for item in reviewed['attempts'][0]['links'] if item['source_id'] == opening_id]
+    previous = next(item for item in opening_links if item['id'] == opening['id'])
+    assert previous == {**opening, 'revoked': True}
+    active = next(item for item in opening_links if not item['revoked'])
+    revoked = write('links/revoke', attempt_id=attempt['id'], link_id=active['id'], reason='correct mistaken allocation')
+    assert revoked['attempts'][0]['summary']['trade_status'] == 'unknown'
+    assert revoked['attempts'][0]['reviews'][0] == closed_review
+    after = write('reviews', attempt_id=attempt['id'], assessment=assessment(), change_reason='updated evidence')
+    assert after['effective_lifecycle'] == terminal
+    assert [r['review_no'] for r in after['attempts'][0]['reviews']] == [3, 2, 1]
+    assert after['attempts'][0]['reviews'][1:] == [closed_review, stage]
     with admin.cursor() as cur:
-        for table in ('qd_trade_plan_attempts','qd_trade_plan_reviews'):
-            with pytest.raises(Exception):cur.execute('UPDATE '+table+' SET source=source')
+        for table in ('qd_trade_plan_attempts', 'qd_trade_plan_reviews'):
+            with pytest.raises(Exception):
+                cur.execute('UPDATE ' + table + ' SET source=source')
 
 
 def test_partial_exit_archive_dedup_and_deleted_source(full_app):
@@ -209,12 +244,69 @@ def test_record_migration_preserves_g1_and_user_delete_is_compatible(full_app):
         assert cur.fetchone()[0]==1
 
 
-def test_unresolved_attempt_blocks_completion_and_errors_name_fields(full_app):
-    client,admin,headers,pid,read,write=setup_plan(full_app)
-    write('state',lifecycle='observing',reason='complete card')
-    link(read,write,seed(admin))
-    response=client.post('/api/trade-plans/'+pid+'/state',headers=headers,json={'request_id':str(uuid4()),'expected_revision':read()['row_revision'],'lifecycle':'completed','reason':'premature'})
-    assert response.status_code==422 and response.get_json()['msg']=='record_attempts_unresolved'
+def test_partial_exit_allows_research_completion(full_app):
+    _, admin, _, _, read, write = setup_plan(full_app)
+    write('state', lifecycle='observing', reason='decision card ready')
+    link(read, write, seed(admin))
+    before = link(read, write, seed(admin, 'close_long', quantity='1', price='110'))
+    assert before['trade_status'] == 'partially_closed'
+
+    after = write('state', lifecycle='completed', reason='research window ended')
+
+    assert after['effective_lifecycle'] == 'completed'
+    assert after['trade_status'] == 'partially_closed'
+    assert after['attempts'] == before['attempts']
+
+
+def test_terminal_state_leaves_managed_position_and_historical_match_intact(full_app):
+    from app.services.live_trading.position_management import maybe_stop_position_management_strategy
+    from app.trade_plans.service import PlanService
+
+    _, admin, _, _, read, write = setup_plan(full_app)
+    observed = write('state', lifecycle='observing', reason='decision card ready')
+    trade_id = seed(admin)
+    with admin.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """UPDATE qd_strategies_trading
+               SET status='running', trading_config='{"position_management":{"enabled":true,"auto_stop_when_flat":true}}'
+               WHERE id=(SELECT strategy_id FROM qd_strategy_trades WHERE id=%s)
+               RETURNING id, status, trading_config, updated_at""",
+            (trade_id,),
+        )
+        strategy = cur.fetchone()
+        cur.execute(
+            """INSERT INTO qd_strategy_positions
+               (user_id,strategy_id,symbol,side,size,entry_price,market_type,credential_id,inst_id)
+               VALUES (1,%s,'BTC/USDT','long',2,100,'spot',901,'BTCUSDT') RETURNING *""",
+            (strategy['id'],),
+        )
+        position = cur.fetchone()
+    link(read, write, trade_id)
+
+    cancelled = write('state', lifecycle='cancelled', reason='hypothesis abandoned')
+
+    assert (cancelled['effective_lifecycle'], cancelled['trade_status']) == ('cancelled', 'holding')
+    assert maybe_stop_position_management_strategy(strategy['id']) is False
+    with admin.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SELECT id, status, trading_config, updated_at FROM qd_strategies_trading WHERE id=%s', (strategy['id'],))
+        assert cur.fetchone() == strategy
+        cur.execute('SELECT * FROM qd_strategy_positions WHERE id=%s', (position['id'],))
+        assert cur.fetchone() == position
+        for table in ('pending_orders', 'qd_strategy_commands', 'qd_quick_trades'):
+            cur.execute(f'SELECT COUNT(*) AS count FROM {table}')
+            assert cur.fetchone()['count'] == 0
+
+    service = PlanService()
+    inputs = {'instrument': observed['snapshot']['instrument'], 'direction': 'long'}
+    prior_order = observed['events'][-1]['recorded_at']
+    later_order = service.now() + timedelta(seconds=1)
+    prior = service.match_at_order_time(1, **inputs, submitted_at=prior_order)
+    assert prior['plan_id'] == cancelled['id']
+    assert service.match_at_order_time(1, **inputs, submitted_at=later_order.isoformat())['status'] == 'no_plan'
+
+
+def test_invalid_risk_input_error_names_field(full_app):
+    client, _, headers, pid, read, _ = setup_plan(full_app)
     snapshot=deepcopy(read()['snapshot'])
     snapshot['risk_inputs']['quantity']='NaN'
     response=client.post('/api/trade-plans/'+pid+'/versions',headers=headers,json={'request_id':str(uuid4()),'expected_revision':read()['row_revision'],'snapshot':snapshot,'change_reason':'bad input'})

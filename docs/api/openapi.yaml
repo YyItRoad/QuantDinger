@@ -10760,8 +10760,7 @@ paths:
         '409':
           description: Revision or idempotency conflict
         '422':
-          description: Invalid lifecycle transition, immutable instrument change,
-            or mismatched analysis reference
+          description: Invalid lifecycle transition or incomplete decision card
         '503':
           description: Storage unavailable
       tags:
@@ -10770,8 +10769,12 @@ paths:
       summary: Recording-only trade plan management; never executes trades
       security:
       - HumanJWT: []
-      description: Recording-only plans; revisions preserve history. Retry writes
-        with the same key and body. Never executes trading.
+      description: 'Recording-only plans; revisions preserve history. Retry writes
+        with the same key and body. Never executes trading. Allowed transitions: draft
+        to observing or cancelled, and observing to draft, cancelled or completed.
+        Entering observing requires a complete decision card. Completed, cancelled
+        and expired plans are terminal. Research can end regardless of trade status.
+        Trade records and reviews remain writable under their normal rules.'
       parameters:
       - name: plan_id
         in: path
