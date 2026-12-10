@@ -12,10 +12,9 @@ openpyxl>=3.1.5,<4
 # Strategy API V2 technical indicator runtime. Wheels bundle the C library.
 TA-Lib==0.8.2
 exchange-calendars>=4.13.2,<5
-# LiteLLM currently declares filelock<4.0, but the 4.2.4 runtime is compatible
-# and resolves CVE-2026-112940, CVE-2026-112913, and CVE-2026-112907.
-# Production installs the complete verified lock with --no-deps.
-filelock>=4.2.4,<5
+# LiteLLM 的依赖上限与安全修复版本冲突，生产镜像按锁文件安装。
+# 4.3.0 起修复依赖审计报告中的 filelock CVE-2026-144352 等问题。
+filelock>=4.3.0,<5
 requests>=2.34.2
 # CVE-2026-97687 and related redirect/decompression advisories; 2.8.0+
 urllib3>=2.8.0,<3
