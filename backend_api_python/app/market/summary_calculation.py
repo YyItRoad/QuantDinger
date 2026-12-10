@@ -23,7 +23,7 @@ CALCULATION_CONFIG = {
     "momentum_windows": MOMENTUM_WINDOWS, "direction_count_window": DIRECTION_WINDOW,
     "atr_period": ATR_PERIOD, "atr_smoothing": "wilder", "atr_change_window": CHANGE_WINDOW,
     "atr_seed": "mean_first_14_consecutive_tr", "range_windows": RANGE_WINDOWS,
-    "volume_average_windows": VOLUME_WINDOWS, "percentage_unit": "percent", "volume_basis": "base_asset",
+    "volume_average_windows": VOLUME_WINDOWS, "percentage_unit": "percent", "volume_basis": "provider_reported",
 }
 
 
@@ -220,7 +220,8 @@ def calculate_period(window, recent_bars_limit, compact):
         "range": _ranges(tail, before, close),
         "volume": _volume(window.volume_unit, current, before),
     }
-    missing = _missing_fields(data) if current else list(data)
+    # 单位属于可选元数据，缺少单位不会妨碍同一序列内的均量和量比计算。
+    missing = [path for path in _missing_fields(data) if path != "volume.unit"] if current else list(data)
     recent = [bar.compact() for bar in bars[-recent_bars_limit:]]
     return {
         "period_config": dict(period_seconds=window.period, candle_origin_seconds=window.origin,

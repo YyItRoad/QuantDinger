@@ -545,12 +545,7 @@ class NativeCryptoPublicClient:
         closed_only: bool = False,
         *,
         instrument_id: str = "",
-        preserve_duplicates: bool = False,
-        preserve_source_rows: bool = False,
     ) -> List[List[Any]]:
-        # Binance 原始行用于由调用方核验收盘时间和成交量，保留源记录及顺序。
-        if preserve_source_rows and self.id != "binance":
-            raise NativeCryptoAPIError("Raw OHLCV rows are only supported for Binance")
         if timeframe not in self.timeframes:
             raise NativeCryptoAPIError(f"Unsupported timeframe {timeframe} on {self.id}")
         limit = max(
@@ -578,10 +573,6 @@ class NativeCryptoPublicClient:
                 params["startTime"] = int(since)
                 params["endTime"] = page_end
             rows = self._get(host + path, params)
-            if preserve_source_rows:
-                if not isinstance(rows, list):
-                    raise NativeCryptoAPIError("Binance returned an invalid K-line response")
-                return rows
             parsed = [[int(row[0]), _float(row[1]), _float(row[2]), _float(row[3]), _float(row[4]), _float(row[5])] for row in rows]
         elif self.id == "okx":
             bar = {"1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H", "12h": "12H", "1d": "1D", "1w": "1W"}.get(timeframe, timeframe)
@@ -709,12 +700,11 @@ class NativeCryptoPublicClient:
             elif self.id == "gate" and self.market_type == "spot":
                 unconfirmed = {int(row[0]) * 1000 for row in rows if len(row) > 7 and str(row[7]).lower() != "true"}
             parsed = [row for row in parsed if row[0] not in unconfirmed and row[0] + tf_ms <= upper_bound]
-        bounded = [row for row in parsed if row and int(row[0]) >= lower_bound
-                   and (since is None or int(row[0]) <= page_end)]
-        # M01 诊断需要保留冲突重复；旧调用继续去重并限制条数。
-        if preserve_duplicates:
-            return sorted(bounded, key=lambda row: row[0])
-        unique = {int(row[0]): row for row in bounded}
+        unique = {
+            int(row[0]): row for row in parsed
+            if row and int(row[0]) >= lower_bound
+            and (since is None or int(row[0]) <= page_end)
+        }
         return sorted(unique.values(), key=lambda row: row[0])[:limit]
 
 
