@@ -65,7 +65,8 @@ def test_market_summary_transports_read_batch(fresh_module, monkeypatch):
     monkeypatch.setattr(fresh_module, "_post", gateway)
     args = {
         "items": [{"symbol": "BTC/USDT", "exchange_id": "binance", "market_type": "swap",
-                   "timeframes": ["1W", "4H"], "asset_id": 1}],
+                   "timeframes": ["1W", "4H"], "asset_id": 1},
+                  {"symbol": "ETH/USDT", "timeframes": ["1D"]}],
         "as_of": "2026-12-09T12:05:00Z",
         "recent_bars_limit": 20,
         "bar_format": "compact",

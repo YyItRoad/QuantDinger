@@ -380,9 +380,10 @@ class MarketSummaryProduct(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     symbol: str
-    exchange_id: str
-    market_type: str
     timeframes: list[str]
+    market: str | None = None
+    exchange_id: str | None = None
+    market_type: str | None = None
     asset_id: StrictInt | None = None
     instrument_id: str | None = None
 
@@ -394,7 +395,7 @@ def get_market_summary(
     recent_bars_limit: StrictInt = 5,
     bar_format: str = "objects",
 ) -> Any:
-    """Read 1W, 1D, 4H or 1H closed-bar facts and quality for exact products at one cutoff."""
+    """Read 1W, 1D, 4H or 1H closed-bar summaries at one cutoff. Product selectors follow get_klines."""
     payload = {
         "items": [item.model_dump(exclude_none=True) for item in items],
         "recent_bars_limit": recent_bars_limit, "bar_format": bar_format,

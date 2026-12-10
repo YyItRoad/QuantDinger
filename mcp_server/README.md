@@ -73,7 +73,7 @@ Every mutating W/B/N/T tool requires a caller-generated `idempotency_key`; retri
 
 ## 批量读取行情摘要
 
-`get_market_summary` 使用 R 权限。`items` 每项填写 `symbol`、`exchange_id`、`market_type` 和 `timeframes`，可附带目录中的 `asset_id` 或 `instrument_id`。同批共享 `as_of`，每个产品周期独立返回质量结果。使用 `bar_format="compact"` 获取紧凑 K 线。参见 [M01 行情摘要接口](../docs/agent/行情事实摘要MCP接口设计.md)。
+`get_market_summary` 使用 R 权限。`items` 每项可只传 `symbol` 和 `timeframes`，默认市场为 `Crypto`。指定产品时沿用 `get_klines` 的参数，成对传 `exchange_id`、`market_type`，可附带目录中的 `asset_id` 或 `instrument_id`。同批共享 `as_of`，每个产品周期独立返回质量结果。使用 `bar_format="compact"` 获取紧凑 K 线。参见 [M01 行情摘要接口](../docs/agent/行情事实摘要MCP接口设计.md)。
 
 ## Strategy API V2 workflow
 

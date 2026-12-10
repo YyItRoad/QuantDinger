@@ -138,6 +138,49 @@ def test_market_summary_uses_standard_kline_service_volume(monkeypatch, venue, k
     assert result['recent_bars']['rows'][-1][-1] == 0
 
 
+def test_default_products_share_kline_routing_without_sharing_each_others_data(monkeypatch):
+    from app.services.kline import KlineService
+
+    calls = []
+
+    def fetch(_, **kwargs):
+        calls.append(kwargs)
+        data = rows(close_at=CLOSE - 2 * 3600)
+        data += [[(CLOSE - 2 * 3600) * 1000, 221, 222, 220, 221, 1]]
+        if kwargs['symbol'] == 'ETH/USDT':
+            data[-2][4] = 220.25
+        return data
+
+    monkeypatch.setattr(KlineService, 'get_kline', fetch)
+    options = validate_request({'items': [
+        {'symbol': 'BTC/USDT', 'timeframes': ['4H']},
+        {'market': 'Crypto', 'symbol': 'ETH/USDT', 'timeframes': ['4H']},
+    ]}, AS_OF)
+    result = build_summary(options, lambda _: True)
+    assert result['coverage']['series']['ok'] == 2
+    assert len(calls) == 2
+    for call in calls:
+        assert set(call) == {'market', 'symbol', 'timeframe', 'limit', 'before_time'}
+        assert call['before_time'] == int(AS_OF.timestamp())
+        assert call['limit'] == 122
+    for entry, price in zip(result['items'], (220, 220.25)):
+        assert entry['instrument']['exchange_id'] is None
+        assert entry['instrument']['market_type'] is None
+        period = entry['periods']['4H']
+        assert period['price']['close'] == price
+        assert period['quality']['actual_close_at'] == '2026-12-09T10:00:00Z'
+        assert period['quality']['source'] == 'default_kline_route'
+
+
+@pytest.mark.parametrize('params', [
+    {'exchange_id': 'binance'}, {'market_type': 'spot'}, {'asset_id': 1},
+    {'instrument_id': 'BTCUSDT'}, {'market': 'USStock'},
+])
+def test_default_products_reject_partial_exact_selector(params):
+    with pytest.raises(ValueError, match='invalid_product'):
+        validate_request({'items': [{'symbol': 'BTC/USDT', 'timeframes': ['4H'], **params}]}, AS_OF)
+
+
 def test_empty_kline_service_result_keeps_reason_and_null_indicators(monkeypatch):
     from app.services.kline import KlineService
 
