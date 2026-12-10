@@ -39,6 +39,911 @@
       }
     },
     "schemas": {
+      "MarketSummaryProductRequest": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string"
+          },
+          "exchange_id": {
+            "type": "string"
+          },
+          "market_type": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "swap"
+            ]
+          },
+          "timeframes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(1[WwDdHh]|4[Hh])$"
+            },
+            "minItems": 1,
+            "maxItems": 4
+          },
+          "asset_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "instrument_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "exchange_id",
+          "market_type",
+          "timeframes"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryRequest": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketSummaryProductRequest"
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "recent_bars_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 5
+          },
+          "bar_format": {
+            "type": "string",
+            "enum": [
+              "objects",
+              "compact"
+            ],
+            "default": "objects"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryInstrument": {
+        "type": "object",
+        "properties": {
+          "asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "market": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "exchange_id": {
+            "type": "string"
+          },
+          "market_type": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "product_type": {
+            "type": "string",
+            "nullable": true
+          },
+          "api_family": {
+            "type": "string",
+            "nullable": true
+          },
+          "base_currency": {
+            "type": "string",
+            "nullable": true
+          },
+          "settle_currency": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "asset_id",
+          "market",
+          "symbol",
+          "exchange_id",
+          "market_type",
+          "instrument_id",
+          "product_type",
+          "api_family",
+          "base_currency",
+          "settle_currency"
+        ],
+        "additionalProperties": false,
+        "nullable": true
+      },
+      "MarketSummaryCoverage": {
+        "type": "object",
+        "properties": {
+          "requested": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "partial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "requested",
+          "ok",
+          "partial",
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryIssue": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_times": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "required": [
+          "code",
+          "count",
+          "open_times"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryQuality": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "error"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "nullable": true
+          },
+          "valid_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "actual_close_at": {
+            "type": "string",
+            "nullable": true,
+            "format": "date-time"
+          },
+          "contiguous_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expected_close_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lag_periods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketSummaryIssue"
+            }
+          },
+          "anomalies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketSummaryIssue"
+            }
+          },
+          "missing_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "status",
+          "source",
+          "valid_count",
+          "actual_close_at"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryMovingAverage": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "number",
+            "nullable": true
+          },
+          "avg_change_5_pct": {
+            "type": "number",
+            "nullable": true
+          },
+          "price_distance_pct": {
+            "type": "number",
+            "nullable": true
+          }
+        },
+        "required": [
+          "value",
+          "avg_change_5_pct",
+          "price_distance_pct"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryRange": {
+        "type": "object",
+        "properties": {
+          "high": {
+            "type": "number",
+            "nullable": true
+          },
+          "low": {
+            "type": "number",
+            "nullable": true
+          },
+          "width": {
+            "type": "number",
+            "nullable": true
+          },
+          "width_pct": {
+            "type": "number",
+            "nullable": true
+          },
+          "position_pct": {
+            "type": "number",
+            "nullable": true
+          },
+          "distance_to_high": {
+            "type": "number",
+            "nullable": true
+          },
+          "distance_to_low": {
+            "type": "number",
+            "nullable": true
+          },
+          "distance_to_high_pct": {
+            "type": "number",
+            "nullable": true
+          },
+          "distance_to_low_pct": {
+            "type": "number",
+            "nullable": true
+          },
+          "prior_high": {
+            "type": "number",
+            "nullable": true
+          },
+          "prior_low": {
+            "type": "number",
+            "nullable": true
+          },
+          "high_at": {
+            "type": "string",
+            "nullable": true,
+            "format": "date-time"
+          },
+          "low_at": {
+            "type": "string",
+            "nullable": true,
+            "format": "date-time"
+          },
+          "prior_high_at": {
+            "type": "string",
+            "nullable": true,
+            "format": "date-time"
+          },
+          "prior_low_at": {
+            "type": "string",
+            "nullable": true,
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "high",
+          "low",
+          "width",
+          "width_pct",
+          "position_pct",
+          "distance_to_high",
+          "distance_to_low",
+          "distance_to_high_pct",
+          "distance_to_low_pct",
+          "prior_high",
+          "prior_low",
+          "high_at",
+          "low_at",
+          "prior_high_at",
+          "prior_low_at"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryBars": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "format": {
+                "type": "string",
+                "enum": [
+                  "objects"
+                ]
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "open_time": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "open": {
+                      "type": "number"
+                    },
+                    "high": {
+                      "type": "number"
+                    },
+                    "low": {
+                      "type": "number"
+                    },
+                    "close": {
+                      "type": "number"
+                    },
+                    "volume": {
+                      "type": "number",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "open_time",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "format",
+              "items"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "format": {
+                "type": "string",
+                "enum": [
+                  "compact"
+                ]
+              },
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "open_time",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume"
+                  ]
+                },
+                "minItems": 6,
+                "maxItems": 6
+              },
+              "rows": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "nullable": true
+                  },
+                  "minItems": 6,
+                  "maxItems": 6
+                }
+              }
+            },
+            "required": [
+              "format",
+              "columns",
+              "rows"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "MarketSummaryPeriod": {
+        "type": "object",
+        "properties": {
+          "period_config": {
+            "type": "object",
+            "properties": {
+              "period_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "candle_origin_seconds": {
+                "type": "integer",
+                "nullable": true,
+                "minimum": 0
+              },
+              "atr_seeded_at": {
+                "type": "string",
+                "nullable": true,
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "period_seconds",
+              "candle_origin_seconds",
+              "atr_seeded_at"
+            ],
+            "additionalProperties": false
+          },
+          "price": {
+            "type": "object",
+            "properties": {
+              "open": {
+                "type": "number",
+                "nullable": true
+              },
+              "high": {
+                "type": "number",
+                "nullable": true
+              },
+              "low": {
+                "type": "number",
+                "nullable": true
+              },
+              "close": {
+                "type": "number",
+                "nullable": true
+              },
+              "previous_close": {
+                "type": "number",
+                "nullable": true
+              },
+              "change_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "amplitude_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "body_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "upper_wick_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "lower_wick_pct": {
+                "type": "number",
+                "nullable": true
+              }
+            },
+            "required": [
+              "open",
+              "high",
+              "low",
+              "close",
+              "previous_close",
+              "change_pct",
+              "amplitude_pct",
+              "body_pct",
+              "upper_wick_pct",
+              "lower_wick_pct"
+            ],
+            "additionalProperties": false
+          },
+          "moving_average": {
+            "type": "object",
+            "properties": {
+              "sma7": {
+                "$ref": "#/components/schemas/MarketSummaryMovingAverage"
+              },
+              "sma20": {
+                "$ref": "#/components/schemas/MarketSummaryMovingAverage"
+              },
+              "sma90": {
+                "$ref": "#/components/schemas/MarketSummaryMovingAverage"
+              }
+            },
+            "required": [
+              "sma7",
+              "sma20",
+              "sma90"
+            ],
+            "additionalProperties": false
+          },
+          "momentum": {
+            "type": "object",
+            "properties": {
+              "return_3_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "return_5_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "return_10_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "return_20_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "last_10": {
+                "type": "object",
+                "properties": {
+                  "up": {
+                    "type": "integer",
+                    "nullable": true,
+                    "minimum": 0
+                  },
+                  "down": {
+                    "type": "integer",
+                    "nullable": true,
+                    "minimum": 0
+                  },
+                  "flat": {
+                    "type": "integer",
+                    "nullable": true,
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "up",
+                  "down",
+                  "flat"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "return_3_pct",
+              "return_5_pct",
+              "return_10_pct",
+              "return_20_pct",
+              "last_10"
+            ],
+            "additionalProperties": false
+          },
+          "volatility": {
+            "type": "object",
+            "properties": {
+              "tr": {
+                "type": "number",
+                "nullable": true
+              },
+              "atr14": {
+                "type": "number",
+                "nullable": true
+              },
+              "atr_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "atr_change_pct": {
+                "type": "number",
+                "nullable": true
+              },
+              "tr_to_previous_atr": {
+                "type": "number",
+                "nullable": true
+              }
+            },
+            "required": [
+              "tr",
+              "atr14",
+              "atr_pct",
+              "atr_change_pct",
+              "tr_to_previous_atr"
+            ],
+            "additionalProperties": false
+          },
+          "range": {
+            "type": "object",
+            "properties": {
+              "last_10": {
+                "$ref": "#/components/schemas/MarketSummaryRange"
+              },
+              "last_20": {
+                "$ref": "#/components/schemas/MarketSummaryRange"
+              },
+              "last_60": {
+                "$ref": "#/components/schemas/MarketSummaryRange"
+              }
+            },
+            "required": [
+              "last_10",
+              "last_20",
+              "last_60"
+            ],
+            "additionalProperties": false
+          },
+          "volume": {
+            "type": "object",
+            "properties": {
+              "current": {
+                "type": "number",
+                "nullable": true
+              },
+              "average_prev_5": {
+                "type": "number",
+                "nullable": true
+              },
+              "average_prev_20": {
+                "type": "number",
+                "nullable": true
+              },
+              "relative_to_prev_5": {
+                "type": "number",
+                "nullable": true
+              },
+              "relative_to_prev_20": {
+                "type": "number",
+                "nullable": true
+              },
+              "unit": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "current",
+              "average_prev_5",
+              "average_prev_20",
+              "relative_to_prev_5",
+              "relative_to_prev_20",
+              "unit"
+            ],
+            "additionalProperties": false
+          },
+          "recent_bars": {
+            "$ref": "#/components/schemas/MarketSummaryBars"
+          },
+          "quality": {
+            "$ref": "#/components/schemas/MarketSummaryQuality"
+          }
+        },
+        "required": [
+          "period_config",
+          "price",
+          "moving_average",
+          "momentum",
+          "volatility",
+          "range",
+          "volume",
+          "recent_bars",
+          "quality"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryConfig": {
+        "type": "object",
+        "properties": {
+          "window_bars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lookback_bars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sma_change_window": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "direction_count_window": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "atr_period": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "atr_change_window": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sma_windows": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "momentum_windows": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "range_windows": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "volume_average_windows": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "atr_seed": {
+            "type": "string"
+          },
+          "atr_smoothing": {
+            "type": "string"
+          },
+          "percentage_unit": {
+            "type": "string"
+          },
+          "volume_basis": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "window_bars",
+          "lookback_bars",
+          "sma_change_window",
+          "direction_count_window",
+          "atr_period",
+          "atr_change_window",
+          "sma_windows",
+          "momentum_windows",
+          "range_windows",
+          "volume_average_windows",
+          "atr_seed",
+          "atr_smoothing",
+          "percentage_unit",
+          "volume_basis"
+        ],
+        "additionalProperties": false
+      },
+      "MarketSummaryBatch": {
+        "type": "object",
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "calculation_config": {
+            "$ref": "#/components/schemas/MarketSummaryConfig"
+          },
+          "coverage": {
+            "type": "object",
+            "properties": {
+              "products": {
+                "$ref": "#/components/schemas/MarketSummaryCoverage"
+              },
+              "series": {
+                "$ref": "#/components/schemas/MarketSummaryCoverage"
+              }
+            },
+            "required": [
+              "products",
+              "series"
+            ],
+            "additionalProperties": false
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "request_index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "status": {
+                  "type": "string",
+                  "enum": ["ok", "partial", "error"]
+                },
+                "instrument": {
+                  "$ref": "#/components/schemas/MarketSummaryInstrument"
+                },
+                "periods": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/MarketSummaryPeriod"
+                  }
+                }
+              },
+              "required": [
+                "request_index",
+                "status",
+                "instrument",
+                "periods"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "schema_version",
+          "as_of",
+          "calculation_config",
+          "coverage",
+          "items"
+        ],
+        "additionalProperties": false
+      },
       "WatchlistAssetSelection": {
         "type": "object",
         "description": "Select a logical asset by ID or a unique exact market/symbol pair. When both are given they must agree. Product filters validate availability, but are not saved on the watchlist.",
@@ -1226,6 +2131,71 @@
         "responses": {
           "200": { "description": "Bars. Exact native responses include asset_id, exchange_id, market_type, instrument_id, settle_currency, api_family and source=exchange_ohlcv." },
           "400": { "description": "Invalid market data query or unsupported exchange/product selection" }
+        }
+      }
+    },
+    "/api/agent/v1/market-summary": {
+      "post": {
+        "operationId": "get_market_summary",
+        "summary": "Read a batch of exact-product market summaries",
+        "description": "One as_of for the batch. Compute each closed-bar product/timeframe independently. An accepted batch can contain partial or failed items.",
+        "x-scope-class": "R",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketSummaryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Batch market summaries and coverage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        0
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/MarketSummaryBatch"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid batch, product parameters or as_of."
+          },
+          "401": {
+            "description": "Authentication required."
+          },
+          "403": {
+            "description": "Missing read scope or market access."
+          },
+          "413": {
+            "description": "Request body is too large."
+          },
+          "429": {
+            "description": "Rate limited."
+          }
         }
       }
     },

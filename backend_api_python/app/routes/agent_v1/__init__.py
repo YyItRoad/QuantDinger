@@ -50,6 +50,7 @@ def register(app) -> None:
     # Import sub-modules so their @agent_v1_bp.route decorators fire.
     from . import health  # noqa: F401
     from . import markets  # noqa: F401
+    from . import market_summary  # noqa: F401
     from . import strategies  # noqa: F401
     from . import strategy_sources  # noqa: F401
     from . import backtests  # noqa: F401

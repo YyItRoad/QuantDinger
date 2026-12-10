@@ -71,6 +71,10 @@ Every mutating W/B/N/T tool requires a caller-generated `idempotency_key`; retri
 
 `get_klines` 和 `get_price` 共用产品参数。查币安 U 本位合约时传 `market=Crypto`、`symbol=NVDA/USDT`、`exchange_id=binance`、`market_type=swap`。可从搜索结果附带 `asset_id` 和交易所的 `instrument_id`，系统会拒绝不一致或有歧义的查询。响应中的 `exchange_id`、`market_type`、`instrument_id`、`settle_currency` 和 `source` 可用于回查来源。报价回退可能使用同合约的分钟线或日线，以 `source` 和 `quote_type` 为准。旧方式继续走默认行情路由。
 
+## 批量读取行情摘要
+
+`get_market_summary` 使用 R 权限。`items` 每项填写 `symbol`、`exchange_id`、`market_type` 和 `timeframes`，可附带目录中的 `asset_id` 或 `instrument_id`。同批共享 `as_of`，每个产品周期独立返回质量结果。使用 `bar_format="compact"` 获取紧凑 K 线。参见 [M01 行情摘要接口](../docs/agent/行情事实摘要MCP接口设计.md)。
+
 ## Strategy API V2 workflow
 
 整仓接管工具要求 `confirm_adoption=true`，复用页面的整仓登记及自动启动；使用 W / `quantdinger.write`，不套用快捷开仓的 T、模拟模式或额度开关。参数与恢复边界见 [MCP 整仓接管](../docs/agent/MCP_POSITION_MANAGEMENT_CN.md)。
