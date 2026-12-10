@@ -26,7 +26,7 @@ concurrency:
 jobs:
   api:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 36
     steps:
       - name: Execute scoped API release
         uses: appleboy/ssh-action@v1
@@ -39,7 +39,7 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || '22' }}
-          command_timeout: 12m
+          command_timeout: 32m
           envs: PHASE,API_TAG,EXPECTED_IMAGE_ID
           script: |
             set -euo pipefail
@@ -134,7 +134,7 @@ jobs:
             apply_image() {
               write_image "$1" "$2"
               "${scoped[@]}" config --quiet
-              "${scoped[@]}" up -d --no-deps --no-build backend
+              "${scoped[@]}" up -d --no-deps --no-build --pull never backend
             }
             wait_health() {
               for _ in $(seq 1 24); do
