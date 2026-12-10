@@ -128,11 +128,11 @@ jobs:
             rollback="quantdinger-local/backend-rollback:${old_suffix:0:12}"
             docker tag "$old_id" "$rollback"
             write_image() {
-              printf 'services:\n  backend:\n    image: %s\n' "$1" > "$override"
+              printf 'services:\n  backend:\n    image: %s\n    environment:\n      SKIP_AUTO_MIGRATE: "true"\n      GIT_TAG: "%s"\n' "$1" "$2" > "$override"
             }
             scoped=("${compose[@]}" -f "$override")
             apply_image() {
-              write_image "$1"
+              write_image "$1" "$2"
               "${scoped[@]}" config --quiet
               "${scoped[@]}" up -d --no-deps --no-build backend
             }
@@ -146,7 +146,7 @@ jobs:
               return 1
             }
             validate_new() {
-              apply_image "$image" || return
+              apply_image "$image" "$API_TAG" || return
               wait_health || return
               [[ "$(docker inspect --format '{{.Image}}' "$backend")" == "$candidate" ]] || return
               status=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
@@ -156,7 +156,7 @@ jobs:
             }
             if ! validate_new; then
               echo 'Scoped API validation failed; rolling back the HTTP backend.'
-              apply_image "$rollback"
+              apply_image "$rollback" "${old_image##*:}"
               wait_health
               exit 1
             fi
