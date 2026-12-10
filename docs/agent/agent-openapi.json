@@ -849,7 +849,8 @@
             "type": "string"
           },
           "volume_basis": {
-            "type": "string"
+            "type": "string",
+            "description": "Volumes are taken as returned by the existing K-line service."
           }
         },
         "required": [

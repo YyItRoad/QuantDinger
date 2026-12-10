@@ -102,117 +102,50 @@ def test_venue_boundary_and_open_bar_exclusion(timeframe, close_at, step):
     assert result['price']['close'] == 220
 
 
-@pytest.mark.parametrize(('kind', 'endpoint'), [
-    ('swap', 'https://fapi.binance.com/fapi/v1/klines'),
-    ('spot', 'https://api.binance.com/api/v3/klines'),
+@pytest.mark.parametrize(('venue', 'kind', 'unit'), [
+    ('binance', 'swap', 'BTC'),
+    ('binance', 'spot', 'BTC'),
+    ('gate', 'spot', 'BTC'),
+    ('bybit', 'swap', None),
 ])
-def test_raw_binance_read_preserves_source_evidence(monkeypatch, kind, endpoint):
-    from app.data_sources.crypto import CryptoDataSource
-    from app.data_sources.native_crypto import NativeCryptoPublicClient
+def test_market_summary_uses_standard_kline_service_volume(monkeypatch, venue, kind, unit):
+    from app.services.kline import KlineService
 
-    native_client = NativeCryptoPublicClient('binance', kind)
-    data = [[*row, row[0] + STEP * 1000 - 1] for row in rows()]
-    data[-3][6] -= 1000
-    data[-2][5] = '0'
-    data[-1][5] = None
-    data.insert(-1, data[-2])
-    calls = []
-    requests = []
-    fetch_ohlcv = native_client.fetch_ohlcv
-
-    def fetch(*args, **kwargs):
-        calls.append((args, kwargs))
-        return fetch_ohlcv(*args, **kwargs)
-
-    def get(url, params):
-        requests.append((url, params))
-        return data
-
-    class Source:
-        exchange = native_client
-
-    monkeypatch.setattr(CryptoDataSource, 'for_exchange', lambda *args: Source())
-    monkeypatch.setattr(native_client, 'fetch_ohlcv', fetch)
-    monkeypatch.setattr(native_client, '_get', get)
-    result = calculate_period(read_window(product(market_type=kind), '4H', AS_OF), 5, True)
-    assert calls and calls[0][1]['preserve_source_rows'] is True
-    assert requests == [(endpoint, dict(symbol='BTCUSDT', interval='4h', limit=121,
-                                         startTime=(CLOSE - 121 * STEP) * 1000,
-                                         endTime=(CLOSE - STEP) * 1000))]
-    assert result['recent_bars']['rows'][-2][-1] == 0
-    assert result['volume']['current'] is None
-    route = 'fapi/v1' if kind == 'swap' else 'api/v3'
-    assert result['quality']['source'] == f'binance:{route}/klines'
-    assert result['quality']['status'] == 'partial'
-    assert result['quality']['valid_count'] == 119
-    assert result['quality']['duplicates'] == 1
-    assert 'timeframe_mismatch' in result['quality']['reasons']
-
-
-def test_exact_native_page_preserves_partial_history_and_rejects_unconfirmed(monkeypatch):
-    from app.data_sources.crypto import CryptoDataSource
-    from app.data_sources.native_crypto import NativeCryptoPublicClient
-
-    client = NativeCryptoPublicClient('okx', 'swap')
     data = rows()
-    data = [
-        [*row, 0, 0, '0' if index == 120 else '1']
-        for index, row in enumerate(data) if index != 113
-    ]
-    data.insert(-1, data[-2])
-    requests = []
+    data[-1][5] = 0
+    data[-2][5] = .25
+    calls = []
 
-    def fetch(url, params):
-        requests.append((url, params))
-        return {'data': data}
+    def fetch(_, **kwargs):
+        calls.append(kwargs)
+        keys = ('time', 'open', 'high', 'low', 'close', 'volume')
+        return [dict(zip(keys, (row[0] // 1000, *row[1:]))) for row in data]
 
-    class Source:
-        exchange = client
-
-    monkeypatch.setattr(client, '_get', fetch)
-    monkeypatch.setattr(CryptoDataSource, 'for_exchange', lambda venue, kind: Source())
-    result = calculate_period(read_window(product(exchange='okx', instrument_id='BTC-USDT-SWAP'),
-                                          '4H', AS_OF), 5, True)
-    quality = result['quality']
-    assert quality['status'] == 'partial'
-    assert quality['valid_count'] == 118
-    assert quality['duplicates'] == 1
-    assert quality['gaps'][0]['count'] == 2
-    assert quality['lag_periods'] == 1
-    assert result['volume']['current'] is None
-    assert requests[0][1]['instId'] == 'BTC-USDT-SWAP'
+    monkeypatch.setattr(KlineService, 'get_kline', fetch)
+    subject = product(exchange=venue, market_type=kind)
+    result = calculate_period(read_window(subject, '4H', AS_OF), 5, True)
+    assert calls == [dict(market='Crypto', symbol='BTC/USDT', timeframe='4H', limit=121,
+                          before_time=CLOSE, exchange_id=venue, market_type=kind,
+                          instrument_id='BTCUSDT', exact_product=True)]
+    assert result['quality'] == dict(status='ok', source='exchange_ohlcv', valid_count=120,
+                                     actual_close_at='2026-12-09T12:00:00Z')
+    assert result['volume']['unit'] == unit
+    assert result['volume']['current'] == 0
+    for size in (5, 20):
+        baseline = sum(row[5] for row in data[-size-1:-1]) / size
+        assert result['volume'][f'average_prev_{size}'] == pytest.approx(baseline)
+        assert result['volume'][f'relative_to_prev_{size}'] == 0
+    assert result['recent_bars']['rows'][-1][-1] == 0
 
 
-def test_native_daily_pages_cover_bitget_history_limit(monkeypatch):
-    from app.data_sources.crypto import CryptoDataSource
-    from app.data_sources.native_crypto import NativeCryptoPublicClient
+def test_empty_kline_service_result_keeps_reason_and_null_indicators(monkeypatch):
+    from app.services.kline import KlineService
 
-    client = NativeCryptoPublicClient('bitget', 'swap')
-    step = 86400
-    close = CLOSE - 20 * 3600
-    candles = rows(close, step)
-    requests = []
-
-    def fetch(url, params):
-        first, end = params['startTime'], params['endTime']
-        requests.append((first, end, params['limit']))
-        return {'data': [row for row in candles if first <= row[0] < end]}
-
-    class Source:
-        exchange = client
-
-    monkeypatch.setattr(client, '_get', fetch)
-    monkeypatch.setattr(CryptoDataSource, 'for_exchange', lambda venue, kind: Source())
-    subject = product(exchange='bitget')
-    daily = calculate_period(read_window(subject, '1D', AS_OF), 5, True)
-    assert daily['quality']['valid_count'] == 120
-    assert 'gaps' not in daily['quality']
-    assert requests == [
-        ((close - 121 * step) * 1000, (close - 31 * step) * 1000, 90),
-        ((close - 31 * step) * 1000, close * 1000, 31),
-    ]
-    weekly = calculate_period(read_window(subject, '1W', AS_OF), 5, True)
-    assert weekly['quality']['reasons'] == ['unsupported_timeframe']
+    monkeypatch.setattr(KlineService, 'get_kline', lambda self, **kw: [])
+    summary = calculate_period(read_window(product(), '4H', AS_OF), 5, True)
+    assert summary['quality']['status'] == 'error'
+    assert summary['quality']['reasons'] == ['no_valid_bars']
+    assert summary['volume']['current'] is None
 
 
 def test_resolution_preserves_actual_product_type_and_checks_identity(monkeypatch):

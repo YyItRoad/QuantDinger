@@ -7,7 +7,7 @@
 - 保留九个数据域 `instrument`、`price`、`moving_average`、`momentum`、`volatility`、`range`、`volume`、`recent_bars`、`quality`。M01 负责取数、标准化计算和质量校验。研究判断继续由 M02 机会雷达和 M05 计划跟踪负责，原规则及权限沿用。
 - 支持多标的、多周期批量查询，周期为 `1W / 1D / 4H / 1H`。同一批次共用一个 `as_of`，各产品、各周期独立返回成功、部分成功或失败。产品身份只返回一次，公共计算配置只返回一次。
 - `price`、`momentum`、`volume`、`recent_bars` 沿用原定数据范围。仅新增产品分类和实际行情接口、ATR 配置以及区间百分比距离。支持紧凑 K 线。数据不足的指标给出 `null`，保留真实的零值。
-- 服务端完整校验，精简正常输出，异常时报告缺口或来源问题。用同源原始 OHLCV 对照独立复算，并以全部自选标的验收批量耗时和传输体积。
+- 服务端完整校验，精简正常输出，异常时报告缺口或来源问题。用同一行情服务返回的标准 OHLCV 对照独立复算，并以全部自选标的验收批量耗时和传输体积。
 - 当前目录可提供 `product_type` 和 `api_family`。具体产品的周期支持、源时间边界与成交量语义要逐项验收。已找到 M05 的操作规则，M02 的实际流程入口未在本仓库定位，联调时以用户正在使用的 M02/M05 版本和基线输入为准。
 
 ### market 行情读取模块
@@ -55,7 +55,7 @@
 
 正常项只包含 `status`、`source`、`valid_count`、`actual_close_at`。 `source` 使用简短的实际提供方和接口标识，聚合来源也应可识别。 `actual_close_at` 表示最新参与计算的 K 线结束时间。
 
-异常时按证据增加 `contiguous_count`、`expected_close_at`、`lag_periods`、`duplicates`、`gaps`、`anomalies`、`missing_fields`、`reasons`；诊断取数时效且掌握实际时间时增加 `fetched_at`。 有有效 K 线时，`missing_fields` 列出 `volume.relative_to_prev_20` 等具体路径。没有有效 K 线时，该字段列出无法计算的数据域，并省略逐槽缺口。原因代码例如 `latest_bar_missing`、`product_identity_conflict`、`timeframe_mismatch`、`volume_unit_unverified`。 `requested_count`、`coverage_pct`、`window_start_at`、`input_sha256` 默认仅保留在服务端内部。
+异常时按证据增加 `contiguous_count`、`expected_close_at`、`lag_periods`、`duplicates`、`gaps`、`anomalies`、`missing_fields`、`reasons`；诊断取数时效且掌握实际时间时增加 `fetched_at`。 有有效 K 线时，`missing_fields` 列出 `volume.relative_to_prev_20` 等具体路径。没有有效 K 线时，该字段列出无法计算的数据域，并省略逐槽缺口。原因代码例如 `latest_bar_missing`、`product_identity_conflict`、`timeframe_mismatch`。 `requested_count`、`coverage_pct`、`window_start_at`、`input_sha256` 默认仅保留在服务端内部。
 
 状态口径建议为：完整且可核验是 `ok`；落后或有缺口但部分数据可信是 `partial`；无有效 K 线、产品冲突或周期无法核验是 `error`。保留固定指标键，不可计算填 `null`；无可用 K 线时返回空数组。
 
@@ -63,7 +63,7 @@
 
 用 `get_catalog_product()` 获取产品并核对精确路由。用 `candle_origin()` 和 `completed_candle_open()` 处理交易所原生周线和其他周期。固定 `as_of` 后，取最近应收盘时点及之前的 119 个槽位，再取紧邻前置 1 根供 TR 使用。数据源可能带回正在形成的 K 线时多取一根。按时间槽核对周期、价格、缺口和重复，缺口不拼接为连续历史。UTC ISO 8601 用于截止时间、收盘和极值时刻，K 线开盘时间用 Unix 秒。百分点用数值表达，2.5 表示 2.5%；相对成交量等比率用倍数表达。 [行情工厂](../../backend_api_python/app/data_sources/factory.py) · [产品目录](../../backend_api_python/app/services/market/product_catalog.py) · [K 线日历](../../backend_api_python/app/data_sources/candle_calendar.py)
 
-现有标准行情路径会将成交量保留两位小数，部分原生适配器将空值转为 0，个别分页分支会去重。行情摘要复用现有交易所原生客户端的 `fetch_ohlcv()` 请求入口及其代理、限流、超时。Binance 现货和 USDT 永续在原有请求入口选择原始行，由摘要校验收盘时间、成交量和重复记录。其他交易所沿用原生周期分页和收盘确认，保留缺口诊断所需的记录。原始成交量精度或单位未核验时返回 `partial`，没有原生周期时报告 `unsupported_timeframe`。与产品类型不匹配的特殊 API 接口族返回 `unsupported_api_family`。旧行情接口、行情分析和交易业务沿用原函数及原口径。未经验证的成交量为 `null`，归类为异常。需要按交易所原始量验收的产品，不能以标准化后的量宣称通过。 [K 线格式化](../../backend_api_python/app/data_sources/base.py) · [原生行情读取](../../backend_api_python/app/data_sources/native_crypto.py)
+M01 直接调用项目现有的 `KlineService.get_kline()`，采用标准 K 线的成交量数值。计算配置用 `volume_basis=provider_reported`。接口有已知单位时返回具体单位，未知时单位为 `null`，有效成交量、均量和量比仍然计算。该口径沿用标准行情可能存在的舍入、去重及历史覆盖处理。与产品类型不匹配的特殊 API 接口族返回 `unsupported_api_family`。 [K 线服务](../../backend_api_python/app/services/kline.py) · [K 线格式化](../../backend_api_python/app/data_sources/base.py)
 
 令 t 是最新有效的已收盘 K 线。零分母或必要数据缺失时返回 `null`。
 
@@ -74,7 +74,7 @@
 | `momentum` | 3/5/10/20 周期累计涨跌幅为 100 × (本收÷N 根前收盘−1)。最近 10 根逐根和各自前收比较，计涨、跌、平。 |
 | `volatility` | TR 取高低差、最高与前收差绝对值和最低与前收差绝对值中的最大值。连续首 14 个有效 TR 平均初始化 ATR，后续为 (13×上一根 ATR＋当前 TR)÷14，遇缺口重新初始化。`atr_seeded_at` 为用于最新 ATR 的初始化段中第 14 个有效 TR 所对应的 K 线**收盘时刻**。ATR 百分比为 100×ATR÷收盘，TR 比率为当前 TR÷前一根 ATR。建议 `atr_change_pct` 为 100×(当前 ATR÷5 根前 ATR−1)，分母来自同一连续段。 |
 | `range` | 最近 10/20/60 根分别返回高、低和对应开盘时刻，极值并列取最近。宽度为高−低，宽度百分比为 100×宽度÷低，价格位置为 100×(收盘−低)÷宽度。保留到边界的价格距离，增加 `distance_to_high_pct=100×(高−收盘)÷收盘` 和 `distance_to_low_pct=100×(收盘−低)÷收盘`。另给排除当前 K 线的前 N 根历史高低及时间。 |
-| `volume` | 当前基础币成交量、单位、前 5/20 根均量和当前量÷前置均量的倍数。零成交与未知量区分，单位无法核验时返回 `null`。 |
+| `volume` | 标准 K 线当前成交量、已知单位、前 5/20 根均量和当前量÷前置均量的倍数。保留行情服务返回的零值，缺失量返回 `null`。 |
 | `recent_bars` | 实际已收盘 K 线从旧到新。对象为 `open_time,open,high,low,close,volume`；紧凑格式带固定 `columns` 与 `rows`。长度参数只影响输出。 |
 
 指标调用复用 `compute_talib_indicator("SMA"/"TRANGE"/"ATR")`。把已核验的连续窗口交给指标函数，M01 层负责区间、平均变化率、比值和质量组装。原市场状态分析的 MA25、提示词、存储与调度延续原流程。 [指标适配器](../../backend_api_python/app/services/factors/talib_adapter.py)
@@ -98,7 +98,7 @@ flowchart TD
     校验 R、批次结构和上限，固定一个 UTC as_of
     每项先校验市场和标的权限，再查唯一产品
     对合法产品的每个周期按日历读同源目标窗口及前置点
-    根据原始证据核对时间、OHLC、成交量及缺口
+    根据返回的标准 K 线核对时间、OHLC、成交量及缺口
     用连续数据计算指标；不足的字段给出 null
     单项失败则供应对应质量状态，继续其余项目
     按输入顺序组装身份、周期数据和汇总覆盖
@@ -107,3 +107,11 @@ flowchart TD
 数值、异常和契约必须先用合成样本验证，再用只读真实行情独立复算。按同一时点验证全部自选的四周期覆盖及耗时、字节数。M02、M05 以固定行情和原规则前后对照进行只读联调，记录初筛和计划跟踪所需证据、工具次数、响应体积和耗时。
 
 [分步实现计划](../superpowers/plans/2026-12-10-m01-market-summary.md)
+
+## 五、KlineService 接入
+
+M01 每个标的周期调用一次现有 `KlineService.get_kline()`。调用形态与 Agent 精确 K 线一致，传产品原生编号、交易所、产品类型和按 `as_of` 算出的收盘边界。底层行情服务继续负责路由、原生分页、限流和适配。M01 使用返回的标准 K 线直接计算，兼容该服务现有的单位和精度。
+
+统一保留九个数据域。M01 在已有 K 线内核对缺口、重复、过期和异常值。如果现有行情服务因上游错误或历史覆盖要求返回空序列，摘要报告 `no_valid_bars` 和空指标。对源接口未给出的成交量单位使用 `null`，同一序列的有效成交量仍参与计算。
+
+未来的批量 K 线也可复用同一服务。本次对外市场范围保持已验收的 Crypto 现货和永续，市场扩展需核验相应产品路由及交易日历。

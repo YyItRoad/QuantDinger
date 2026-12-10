@@ -1,17 +1,15 @@
-"""M01 产品核验、同源取数和收盘时间槽。原 K 线入口继续使用自己的数据口径。"""
+"""M01 产品核验、标准 K 线读取与已收盘时间槽。"""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from hashlib import sha256
-import json
 import logging
 from math import isfinite
 
 from app.data_sources.candle_calendar import candle_origin, completed_candle_open
+from app.services.kline import KlineService
 from app.services.market.product_catalog import get_catalog_product
 from app.services.market_context import parse_crypto_identifier
-from app.utils.resource_guard import assert_fd_available, is_fd_exhaustion, mark_fd_exhausted
 
 logger = logging.getLogger(__name__)
 
@@ -116,28 +114,29 @@ def _number(value):
     return None
 
 
-def _parse_bar(opened, raw, unit):
+def _parse_bar(opened, raw):
     values = [_number(value) for value in raw[1:5]]
     if any(value is None or value <= 0 for value in values):
         return None, "invalid_ohlc"
     opening, high, low, close = values
     if not low <= min(opening, close) <= max(opening, close) <= high:
         return None, "invalid_ohlc"
-    volume = _number(raw[5]) if unit and len(raw) > 5 else None
+    volume = _number(raw[5]) if len(raw) > 5 else None
     if volume is not None and volume < 0:
         return Candle(opened, opening, high, low, close, None), "invalid_volume"
     return Candle(opened, opening, high, low, close, volume), None
 
 
-def window_from_rows(rows, instrument, timeframe, as_of, *, source, volume_verified=True,
-                     reasons=(), fetched_at=None, require_close_time=False):
+def window_from_rows(rows, instrument, timeframe, as_of, *, source, reasons=(), fetched_at=None):
     period = TIMEFRAMES[timeframe]
     venue, kind = instrument["exchange_id"], instrument["market_type"]
     origin = candle_origin(timeframe, venue, kind)
     cutoff = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + period
     first = cutoff - (WINDOW_BARS + LOOKBACK_BARS) * period
     base = instrument.get("base_currency") or instrument["symbol"].partition("/")[0]
-    unit = base if volume_verified and source else None
+    # Binance 和 Gate 现货已确认返回基础币量。其它来源保留数值，未知单位用 null。
+    base_volume = venue == "binance" or (venue == "gate" and kind == "spot")
+    unit = (base or None) if source and base_volume else None
     candles, seen, blocked = {}, {}, set()
     issues = {}
     duplicates = 0
@@ -162,12 +161,7 @@ def window_from_rows(rows, instrument, timeframe, as_of, *, source, volume_verif
         if (opened - origin) % period:
             issue("timeframe_mismatch", opened)
             continue
-        if require_close_time:
-            native_close = _number(raw[6]) if len(raw) > 6 else None
-            if native_close != (opened + period) * 1000 - 1:
-                issue("timeframe_mismatch", opened)
-                continue
-        candle, problem = _parse_bar(opened, raw, unit)
+        candle, problem = _parse_bar(opened, raw)
         fingerprint = (candle, problem)
         if opened in seen:
             duplicates += 1
@@ -189,67 +183,26 @@ def window_from_rows(rows, instrument, timeframe, as_of, *, source, volume_verif
     return Window(cutoff, period, origin, candles, source, unit, duplicates, anomalies, tuple(reasons), fetched_at)
 
 
-def _native_pages(client, instrument, timeframe, close, start):
-    step = TIMEFRAMES[timeframe]
-    page_size = client.ohlcv_page_limit(historical=True)
-    if client.id == "bitget":
-        page_size = min(page_size, 90 * 86400 // step)
-    # Binance 保留原始收盘时间与量，由 M01 核验。其它交易所由原生适配器核验收盘。
-    evidence = ({"preserve_source_rows": True} if client.id == "binance"
-                else {"closed_only": True, "preserve_duplicates": True})
-    # 原生页可以缺槽。按预期槽位翻页，保留各页证据并避免跨缺口补值。
-    for opening in range(start, close, page_size * step):
-        yield client.fetch_ohlcv(
-            instrument["symbol"], timeframe.lower(), since=opening * 1000, until=close * 1000,
-            limit=min(page_size, (close - opening) // step), instrument_id=instrument["instrument_id"],
-            **evidence,
-        )
-
-
 def read_window(instrument, timeframe, as_of):
-    from app.data_sources.crypto import CryptoDataSource
-
     venue, kind = instrument["exchange_id"], instrument["market_type"]
-    step = TIMEFRAMES[timeframe]
-    close = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + step
-    start = close - (WINDOW_BARS + LOOKBACK_BARS) * step
-    raw, reasons, source, volume_verified, fetched_at = [], (), None, False, None
     if instrument.get("api_family") != kind:
-        reasons = ("unsupported_api_family",)
-    else:
-        try:
-            assert_fd_available("market summary native klines")
-            client = CryptoDataSource.for_exchange(venue, kind).exchange
-            if timeframe.lower() not in client.timeframes:
-                reasons = ("unsupported_timeframe",)
-            else:
-                volume_verified = venue == "binance"
-                if not volume_verified:
-                    source = f"{venue}:native-rest/{kind}"
-                for page in _native_pages(client, instrument, timeframe, close, start):
-                    raw.extend(page)
-                if volume_verified:
-                    source = f"binance:{'fapi/v1' if kind == 'swap' else 'api/v3'}/klines"
-            fetched_at = utc_text(datetime.now(timezone.utc).timestamp())
-        except Exception as exc:
-            if is_fd_exhaustion(exc):
-                mark_fd_exhausted(exc)
-            logger.debug("Market summary upstream failed: %s %s", venue, timeframe, exc_info=True)
-            reasons = ("upstream_unavailable",)
-    if raw and not volume_verified:
-        # 原生适配层可能已把缺失量转成 0，且部分合约用张数，保留 OHLC 证据。
-        reasons += ("raw_precision_unverified", "volume_unit_unverified")
-    window = window_from_rows(raw, instrument, timeframe, as_of, source=source, reasons=reasons,
-                              volume_verified=volume_verified, fetched_at=fetched_at,
-                              require_close_time=volume_verified)
-    if logger.isEnabledFor(logging.DEBUG):
-        # 指纹覆盖计算使用的时间槽和前置点，顺序确定。排障时无需记录原始 K 线。
-        openings = range(start, close, step)
-        inputs = [window.candles[t].compact() if t in window.candles else None for t in openings]
-        count = sum(t in window.candles for t in window.openings)
-        fingerprint = sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()
-        logger.debug("Market summary source=%s instrument=%s timeframe=%s window_start_at=%s "
-                     "requested_count=%s coverage_pct=%s input_sha256=%s", source,
-                     instrument["instrument_id"], timeframe, utc_text(window.start), WINDOW_BARS,
-                     100 * count / WINDOW_BARS, fingerprint)
-    return window
+        return window_from_rows((), instrument, timeframe, as_of, source=None,
+                                reasons=("unsupported_api_family",))
+
+    # 与现有 Agent K 线使用相同的精确产品路由。截止时间使用应收盘边界；
+    # 额外一根连续 K 线仅用于前收和 ATR 初始化，摘要窗口由后续槽位校验决定。
+    close = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + TIMEFRAMES[timeframe]
+    try:
+        rows = KlineService().get_kline(
+            market=instrument["market"], symbol=instrument["symbol"], timeframe=timeframe,
+            limit=WINDOW_BARS + LOOKBACK_BARS, before_time=close, exchange_id=venue,
+            market_type=kind, instrument_id=instrument["instrument_id"], exact_product=True,
+        ) or []
+    except Exception:
+        logger.debug("Market summary upstream failed: %s %s", venue, timeframe, exc_info=True)
+        return window_from_rows((), instrument, timeframe, as_of, source=None,
+                                reasons=("upstream_unavailable",))
+
+    return window_from_rows(rows, instrument, timeframe, as_of,
+                            source="exchange_ohlcv" if rows else None,
+                            fetched_at=utc_text(datetime.now(timezone.utc).timestamp()))
