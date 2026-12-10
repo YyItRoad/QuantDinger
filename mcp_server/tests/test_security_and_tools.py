@@ -31,7 +31,7 @@ def fresh_module(monkeypatch):
 
 
 def test_mcp_tool_registry_complete(fresh_module):
-    assert len(fresh_module.MCP_TOOL_NAMES) == 82
+    assert len(fresh_module.MCP_TOOL_NAMES) == 83
     # Every exported name should correspond to a registered @mcp.tool function.
     for name in fresh_module.MCP_TOOL_NAMES:
         assert hasattr(fresh_module, name), f"missing tool function: {name}"
@@ -58,6 +58,24 @@ def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monk
     result = asyncio.run(fresh_module.mcp.call_tool("get_klines", args))
     gateway.assert_called_once_with("/api/agent/v1/klines", params=args)
     assert json.loads(result[0].text) == {"count": 0, "klines": []}
+
+
+def test_market_summary_transports_read_batch(fresh_module, monkeypatch):
+    gateway = Mock(return_value={"items": []})
+    monkeypatch.setattr(fresh_module, "_post", gateway)
+    args = {
+        "items": [{"symbol": "BTC/USDT", "exchange_id": "binance", "market_type": "swap",
+                   "timeframes": ["1W", "4H"], "asset_id": 1}],
+        "as_of": "2026-12-09T12:05:00Z",
+        "recent_bars_limit": 20,
+        "bar_format": "compact",
+    }
+    tool = next(tool for tool in asyncio.run(fresh_module.mcp.list_tools()) if tool.name == "get_market_summary")
+    assert tool.annotations.readOnlyHint
+    assert tool.inputSchema["required"] == ["items"]
+    result = asyncio.run(fresh_module.mcp.call_tool(tool.name, args))
+    gateway.assert_called_once_with("/api/agent/v1/market-summary", json=args)
+    assert json.loads(result[0].text) == gateway.return_value
 
 
 def test_get_price_advertises_and_forwards_exact_product(fresh_module, monkeypatch):

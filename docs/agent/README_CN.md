@@ -10,6 +10,7 @@
 4. [Agent OpenAPI](agent-openapi.json)：查看 `/api/agent/v1` 的机器可读契约。
 5. [API 约定](../architecture/API_CONVENTIONS.md)（英文）：理解响应、认证和接口分层。
 6. [MCP 整仓接管](MCP_POSITION_MANAGEMENT_CN.md)：W 权限接管及自动启动管理。
+7. [行情事实摘要 MCP 接口设计](行情事实摘要MCP接口设计.md)：M01 批量查询、指标及质量口径。
 
 ## 权限模型
 

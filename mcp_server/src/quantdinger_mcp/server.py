@@ -12,7 +12,7 @@ import sys
 from typing import Any
 
 import httpx
-from pydantic import StrictInt
+from pydantic import BaseModel, ConfigDict, StrictInt
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -42,6 +42,7 @@ MCP_TOOL_NAMES = (
     "list_markets",
     "search_symbols",
     "get_klines",
+    "get_market_summary",
     "get_price",
     "list_strategies",
     "get_strategy",
@@ -373,6 +374,34 @@ def get_klines(
         params["before_time"] = int(before_time)
     params.update(_market_data_product(exchange_id, market_type, asset_id, instrument_id))
     return _get("/api/agent/v1/klines", params=params)
+
+
+class MarketSummaryProduct(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    exchange_id: str
+    market_type: str
+    timeframes: list[str]
+    asset_id: StrictInt | None = None
+    instrument_id: str | None = None
+
+
+@_tool
+def get_market_summary(
+    items: list[MarketSummaryProduct],
+    as_of: str | None = None,
+    recent_bars_limit: StrictInt = 5,
+    bar_format: str = "objects",
+) -> Any:
+    """Read 1W, 1D, 4H or 1H closed-bar facts and quality for exact products at one cutoff."""
+    payload = {
+        "items": [item.model_dump(exclude_none=True) for item in items],
+        "recent_bars_limit": recent_bars_limit, "bar_format": bar_format,
+    }
+    if as_of is not None:
+        payload["as_of"] = as_of
+    return _post("/api/agent/v1/market-summary", json=payload)
 
 
 @_tool

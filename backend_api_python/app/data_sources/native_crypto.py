@@ -545,6 +545,7 @@ class NativeCryptoPublicClient:
         closed_only: bool = False,
         *,
         instrument_id: str = "",
+        preserve_duplicates: bool = False,
     ) -> List[List[Any]]:
         if timeframe not in self.timeframes:
             raise NativeCryptoAPIError(f"Unsupported timeframe {timeframe} on {self.id}")
@@ -700,11 +701,12 @@ class NativeCryptoPublicClient:
             elif self.id == "gate" and self.market_type == "spot":
                 unconfirmed = {int(row[0]) * 1000 for row in rows if len(row) > 7 and str(row[7]).lower() != "true"}
             parsed = [row for row in parsed if row[0] not in unconfirmed and row[0] + tf_ms <= upper_bound]
-        unique = {
-            int(row[0]): row for row in parsed
-            if row and int(row[0]) >= lower_bound
-            and (since is None or int(row[0]) <= page_end)
-        }
+        bounded = [row for row in parsed if row and int(row[0]) >= lower_bound
+                   and (since is None or int(row[0]) <= page_end)]
+        # M01 诊断需要保留冲突重复；旧调用继续去重并限制条数。
+        if preserve_duplicates:
+            return sorted(bounded, key=lambda row: row[0])
+        unique = {int(row[0]): row for row in bounded}
         return sorted(unique.values(), key=lambda row: row[0])[:limit]
 
 
