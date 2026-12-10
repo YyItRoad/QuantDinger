@@ -160,9 +160,9 @@ def test_default_products_share_kline_routing_without_sharing_each_others_data(m
     assert result['coverage']['series']['ok'] == 2
     assert len(calls) == 2
     for call in calls:
-        assert set(call) == {'market', 'symbol', 'timeframe', 'limit', 'before_time'}
+        assert set(call) == {'market', 'symbol', 'timeframe', 'limit', 'before_time', 'closed_only'}
         assert call['before_time'] == int(AS_OF.timestamp())
-        assert call['limit'] == 122
+        assert call['limit'] == 122 and call['closed_only'] is True
     for entry, price in zip(result['items'], (220, 220.25)):
         assert entry['instrument']['exchange_id'] is None
         assert entry['instrument']['market_type'] is None
@@ -170,6 +170,31 @@ def test_default_products_share_kline_routing_without_sharing_each_others_data(m
         assert period['price']['close'] == price
         assert period['quality']['actual_close_at'] == '2026-12-09T10:00:00Z'
         assert period['quality']['source'] == 'default_kline_route'
+
+
+@pytest.mark.parametrize('includes_forming', [False, True])
+def test_default_kline_service_keeps_latest_closed_bar(monkeypatch, includes_forming):
+    from app.data_sources.crypto import CryptoDataSource
+    from app.data_sources.factory import DataSourceFactory
+
+    upstream = CryptoDataSource.for_exchange('binance', 'spot')
+    data = [[(CLOSE - offset * STEP) * 1000, 99, 102, 98, 100, 10]
+            for offset in range(150, 0, -1)]
+    if includes_forming:
+        data.append([CLOSE * 1000, 100, 202, 99, 200, 25])
+
+    def fetch(_url, params):
+        return [row for row in data if params['startTime'] <= row[0] <= params['endTime']][:params['limit']]
+
+    monkeypatch.setattr(DataSourceFactory, '_resolve_source', lambda *args, **kwargs: upstream)
+    monkeypatch.setattr(upstream.exchange, '_get', fetch)
+    instrument = resolve_product(dict(symbol='BTC/USDT', exchange_id=None, market_type=None))
+    result = calculate_period(read_window(instrument, '4H', AS_OF), 5, True)
+    assert result['quality']['status'] == 'ok'
+    assert result['quality']['valid_count'] == 120
+    assert result['quality']['actual_close_at'] == '2026-12-09T12:00:00Z'
+    assert result['price']['close'] == 100
+    assert result['recent_bars']['rows'][-1][0] == CLOSE - STEP
 
 
 @pytest.mark.parametrize('params', [
