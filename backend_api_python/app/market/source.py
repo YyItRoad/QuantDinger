@@ -1,5 +1,6 @@
 """M01 产品核验、标准 K 线读取与已收盘时间槽。"""
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -39,7 +40,7 @@ class Candle:
 class Window:
     expected_close: int
     period: int
-    origin: int
+    origin: int | None
     candles: dict[int, Candle]
     source: str | None
     volume_unit: str | None
@@ -65,6 +66,13 @@ def resolve_product(request):
     if (not canonical or (symbol_kind and symbol_kind != kind)
             or (symbol_exchange and symbol_exchange != exchange) or (":" in pair and kind != "swap")):
         raise ValueError("product_identity_conflict")
+    if not exchange:
+        # 标准默认行情不提供可核验的产品身份。显式限定的代码需走精确产品路由。
+        if "@" in request["symbol"] or ":" in pair:
+            raise ValueError("product_identity_conflict")
+        return dict(market=request.get("market", "Crypto"), symbol=canonical, asset_id=None,
+                    exchange_id=None, market_type=None, instrument_id=None, product_type=None,
+                    api_family=None, base_currency=None, settle_currency=None)
     try:
         row = get_catalog_product(
             market="Crypto", symbol=canonical, exchange_id=exchange, market_type=kind,
@@ -130,8 +138,22 @@ def _parse_bar(opened, raw):
 def window_from_rows(rows, instrument, timeframe, as_of, *, source, reasons=(), fetched_at=None):
     period = TIMEFRAMES[timeframe]
     venue, kind = instrument["exchange_id"], instrument["market_type"]
-    origin = candle_origin(timeframe, venue, kind)
-    cutoff = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + period
+    if venue:
+        origin = candle_origin(timeframe, venue, kind)
+        cutoff = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + period
+    else:
+        # 默认路由不暴露交易所，使用返回序列的开盘时间确定周期锚点。
+        anchors = Counter()
+        for row in rows:
+            try:
+                time = _opening(row["time"] if isinstance(row, dict) else row[0])
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+            if time + period <= as_of.timestamp():
+                anchors[time % period] += 1
+        origin = anchors.most_common(1)[0][0] if anchors else None
+        stamp = int(as_of.timestamp())
+        cutoff = stamp - (stamp - (origin or 0)) % period
     first = cutoff - (WINDOW_BARS + LOOKBACK_BARS) * period
     base = instrument.get("base_currency") or instrument["symbol"].partition("/")[0]
     # Binance 和 Gate 现货已确认返回基础币量。其它来源保留数值，未知单位用 null。
@@ -158,7 +180,7 @@ def window_from_rows(rows, instrument, timeframe, as_of, *, source, reasons=(), 
         # 这里只保留本次 as_of 前已收盘的槽位和一根前置 K 线。
         if not first <= opened <= cutoff - period:
             continue
-        if (opened - origin) % period:
+        if origin is not None and (opened - origin) % period:
             issue("timeframe_mismatch", opened)
             continue
         candle, problem = _parse_bar(opened, raw)
@@ -189,20 +211,27 @@ def read_window(instrument, timeframe, as_of):
         return window_from_rows((), instrument, timeframe, as_of, source=None,
                                 reasons=("unsupported_api_family",))
 
-    # 与现有 Agent K 线使用相同的精确产品路由。截止时间使用应收盘边界；
-    # 额外一根连续 K 线仅用于前收和 ATR 初始化，摘要窗口由后续槽位校验决定。
-    close = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + TIMEFRAMES[timeframe]
+    # 精确产品沿用 Agent K 线参数。走默认行情时多取一根，供丢弃未收盘数据。
+    limit = WINDOW_BARS + LOOKBACK_BARS
+    if venue:
+        close = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + TIMEFRAMES[timeframe]
+        product = dict(exchange_id=venue, market_type=kind,
+                       instrument_id=instrument["instrument_id"], exact_product=True)
+    else:
+        close = int(as_of.timestamp())
+        limit += 1
+        product = {}
     try:
         rows = KlineService().get_kline(
             market=instrument["market"], symbol=instrument["symbol"], timeframe=timeframe,
-            limit=WINDOW_BARS + LOOKBACK_BARS, before_time=close, exchange_id=venue,
-            market_type=kind, instrument_id=instrument["instrument_id"], exact_product=True,
+            limit=limit, before_time=close, **product,
         ) or []
     except Exception:
         logger.debug("Market summary upstream failed: %s %s", venue, timeframe, exc_info=True)
         return window_from_rows((), instrument, timeframe, as_of, source=None,
                                 reasons=("upstream_unavailable",))
 
+    source = "exchange_ohlcv" if venue else "default_kline_route"
     return window_from_rows(rows, instrument, timeframe, as_of,
-                            source="exchange_ohlcv" if rows else None,
+                            source=source if rows else None,
                             fetched_at=utc_text(datetime.now(timezone.utc).timestamp()))

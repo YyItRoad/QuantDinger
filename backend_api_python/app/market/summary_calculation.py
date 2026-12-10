@@ -184,7 +184,8 @@ def _quality(window, actual, valid, contiguous, missing):
         reasons.extend(issue["code"] for issue in window.anomalies)
     if not actual or reasons or missing:
         quality["status"] = "partial" if actual else "error"
-        quality["expected_close_at"] = utc_text(window.expected_close)
+        if window.origin is not None:
+            quality["expected_close_at"] = utc_text(window.expected_close)
         quality["contiguous_count"] = contiguous
         quality["reasons"] = sorted(set(reasons or ["missing_fields"]))
         if lag is not None:

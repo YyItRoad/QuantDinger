@@ -41,7 +41,13 @@
     "schemas": {
       "MarketSummaryProductRequest": {
         "type": "object",
+        "description": "Omit all product selectors to use the default K-line route. To select a Crypto product, supply both exchange_id and market_type.",
         "properties": {
+          "market": {
+            "type": "string",
+            "default": "Crypto",
+            "pattern": "^[Cc][Rr][Yy][Pp][Tt][Oo]$"
+          },
           "symbol": {
             "type": "string"
           },
@@ -75,9 +81,20 @@
         },
         "required": [
           "symbol",
-          "exchange_id",
-          "market_type",
           "timeframes"
+        ],
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                { "required": ["exchange_id"] },
+                { "required": ["market_type"] },
+                { "required": ["asset_id"] },
+                { "required": ["instrument_id"] }
+              ]
+            }
+          },
+          { "required": ["exchange_id", "market_type"] }
         ],
         "additionalProperties": false
       },
@@ -121,7 +138,8 @@
         "properties": {
           "asset_id": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "nullable": true
           },
           "market": {
             "type": "string"
@@ -130,13 +148,16 @@
             "type": "string"
           },
           "exchange_id": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "market_type": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "instrument_id": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "product_type": {
             "type": "string",

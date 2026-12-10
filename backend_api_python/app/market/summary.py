@@ -11,6 +11,7 @@ from app.utils.logger import get_logger
 from .source import TIMEFRAMES, read_window, resolve_product, utc_text, window_from_rows
 from .summary_calculation import CALCULATION_CONFIG, calculate_period
 
+PRODUCT_SELECTORS = {"exchange_id", "market_type", "asset_id", "instrument_id"}
 MAX_ITEMS = 20
 MAX_SERIES = 80
 BATCH_WORK_TIMEOUT_S = 45
@@ -47,20 +48,25 @@ def validate_request(body, now):
         raise ValueError("invalid_batch_size")
     items = []
     for raw in raw_items:
-        if not isinstance(raw, dict) or set(raw) - {
-            "symbol", "exchange_id", "market_type", "timeframes", "asset_id", "instrument_id",
-        }:
+        if not isinstance(raw, dict) or set(raw) - (PRODUCT_SELECTORS | {"market", "symbol", "timeframes"}):
+            raise ValueError("invalid_product")
+        market = _text(raw, "market", 20) if "market" in raw else "Crypto"
+        if market.lower() != "crypto":
             raise ValueError("invalid_product")
         symbol = _text(raw, "symbol")
-        exchange = normalize_exchange_id(_text(raw, "exchange_id", 30))
-        kind = _text(raw, "market_type", 8).lower()
-        if exchange not in SUPPORTED_CRYPTO_EXCHANGE_IDS or kind not in ("spot", "swap"):
-            raise ValueError("invalid_product")
+        exchange = kind = None
+        if PRODUCT_SELECTORS.intersection(raw):
+            if not {"exchange_id", "market_type"} <= raw.keys():
+                raise ValueError("invalid_product")
+            exchange = normalize_exchange_id(_text(raw, "exchange_id", 30))
+            kind = _text(raw, "market_type", 8).lower()
+            if exchange not in SUPPORTED_CRYPTO_EXCHANGE_IDS or kind not in ("spot", "swap"):
+                raise ValueError("invalid_product")
         periods = raw.get("timeframes")
         if (not isinstance(periods, list) or not 1 <= len(periods) <= len(TIMEFRAMES)
                 or any(not isinstance(period, str) or period.upper() not in TIMEFRAMES for period in periods)):
             raise ValueError("invalid_timeframes")
-        item = dict(symbol=symbol, exchange_id=exchange, market_type=kind,
+        item = dict(market="Crypto", symbol=symbol, exchange_id=exchange, market_type=kind,
                     timeframes=tuple(dict.fromkeys(period.upper() for period in periods)))
         if "asset_id" in raw:
             asset_id = raw["asset_id"]
@@ -130,7 +136,8 @@ def build_summary(options, allows):
         period_keys = {}
         if instrument:
             for period in item["timeframes"]:
-                key = (instrument["exchange_id"], instrument["market_type"], instrument["instrument_id"], period)
+                key = (instrument["market"], instrument["exchange_id"], instrument["market_type"],
+                       instrument["instrument_id"] or instrument["symbol"], period)
                 jobs[key] = (instrument, period)
                 period_keys[period] = key
         descriptors.append((item, instrument, reason, period_keys))
