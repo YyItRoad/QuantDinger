@@ -1,4 +1,4 @@
-name: Scoped M01 backend release
+name: Scoped market API release
 on:
   workflow_dispatch:
     inputs:
@@ -78,29 +78,32 @@ jobs:
                         async with ClientSession(reader, writer) as session:
                             await session.initialize()
                             tools = (await session.list_tools()).tools
-                            summary = next(tool for tool in tools if tool.name == "get_market_summary")
-                            assert summary.annotations.readOnlyHint
-                            response = await session.call_tool(summary.name, {
+                            tool = next(tool for tool in tools if tool.name == "get_klines_batch")
+                            assert tool.annotations.readOnlyHint
+                            queries = [("BTC/USDT", "4H"), ("ETH/USDT", "4H"), ("BTC/USDT", "1D")]
+                            response = await session.call_tool(tool.name, {
                                 "items": [
-                                    {"symbol": "BTC/USDT", "timeframes": ["4H"]},
-                                    {"symbol": "BTC/USDT", "exchange_id": "binance", "market_type": "swap", "timeframes": ["4H"]},
+                                    {"market": "Crypto", "symbol": symbol, "timeframe": timeframe, "limit": 5,
+                                     "exchange_id": "binance", "market_type": "swap"}
+                                    for symbol, timeframe in queries
                                 ],
                                 "bar_format": "compact",
                             })
                             if response.isError:
-                                raise RuntimeError("Production MCP call returned a tool error")
+                                raise RuntimeError("Production MCP returned a tool error")
                             data = json.loads(response.content[0].text)
                             if data.get("error"):
-                                raise RuntimeError(f"Agent Gateway response error, status={data.get('status')}")
-                            assert len(data["items"]) == 2
-                            for item in data["items"]:
-                                period = item["periods"]["4H"]
-                                quality = period["quality"]
-                                print("series", item["request_index"], quality["status"], quality["source"],
-                                      quality["valid_count"], quality["actual_close_at"], quality.get("reasons", []))
-                                assert quality["valid_count"] > 0
-                                assert period["volume"]["relative_to_prev_20"] is not None
-                            print("production_mcp_summary_verified=true")
+                                raise RuntimeError(f"Agent Gateway error, status={data.get('status')}")
+                            assert data["coverage"] == {"requested": 3, "ok": 3, "empty": 0, "error": 0}, data["coverage"]
+                            for index, (entry, (symbol, timeframe)) in enumerate(zip(data["items"], queries, strict=True)):
+                                assert entry["request_index"] == index
+                                assert (entry["symbol"], entry["timeframe"], entry["status"]) == (symbol, timeframe, "ok")
+                                assert (entry["exchange_id"], entry["market_type"]) == ("binance", "swap")
+                                assert entry["count"] == 5 and len(entry["klines"]["rows"]) == 5
+                                assert entry["klines"]["columns"] == ["time", "open", "high", "low", "close", "volume"]
+                                assert all(len(row) == 6 for row in entry["klines"]["rows"])
+                                print("series", index, symbol, timeframe, entry["status"], entry["count"])
+                            print("production_mcp_klines_batch_verified=true")
 
             asyncio.run(asyncio.wait_for(verify(), timeout=90))
             PYVERIFY
@@ -123,7 +126,7 @@ jobs:
               done < <(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Names}}' | sort)
             }
             before=$(snapshot)
-            override="/opt/quantdinger/docker-compose.m01-api-$API_TAG.yml"
+            override="/opt/quantdinger/docker-compose.market-api-$API_TAG.yml"
             old_suffix=${old_id#sha256:}
             rollback="quantdinger-local/backend-rollback:${old_suffix:0:12}"
             docker tag "$old_id" "$rollback"
@@ -151,7 +154,7 @@ jobs:
               [[ "$(docker inspect --format '{{.Image}}' "$backend")" == "$candidate" ]] || return
               status=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
                 -H 'Content-Type: application/json' -d '{}' \
-                http://127.0.0.1:5000/api/agent/v1/market-summary) || return
+                http://127.0.0.1:5000/api/agent/v1/klines/batch) || return
               [[ "$status" == 401 ]]
             }
             if ! validate_new; then
