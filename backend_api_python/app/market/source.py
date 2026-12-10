@@ -189,36 +189,20 @@ def window_from_rows(rows, instrument, timeframe, as_of, *, source, volume_verif
     return Window(cutoff, period, origin, candles, source, unit, duplicates, anomalies, tuple(reasons), fetched_at)
 
 
-def _binance_rows(instrument, timeframe, expected_close, window_start):
-    from app.data_sources.crypto import CryptoDataSource
-
-    kind = instrument["market_type"]
-    assert_fd_available("market summary Binance klines")
-    client = CryptoDataSource.for_exchange("binance", kind).exchange
-    # 复用原生客户端的代理、限流及超时。直接保留 REST 数组里的原始量和重复记录。
-    url = ("https://fapi.binance.com/fapi/v1/klines" if kind == "swap"
-           else "https://api.binance.com/api/v3/klines")
-    payload = client._get(url, {
-        "symbol": instrument["instrument_id"], "interval": timeframe.lower(),
-        "startTime": window_start * 1000, "endTime": expected_close * 1000 - 1,
-        "limit": WINDOW_BARS + LOOKBACK_BARS,
-    })
-    if not isinstance(payload, list):
-        raise ValueError("invalid_source_response")
-    return payload
-
-
 def _native_pages(client, instrument, timeframe, close, start):
     step = TIMEFRAMES[timeframe]
     page_size = client.ohlcv_page_limit(historical=True)
     if client.id == "bitget":
         page_size = min(page_size, 90 * 86400 // step)
+    # Binance 保留原始收盘时间与量，由 M01 核验。其它交易所由原生适配器核验收盘。
+    evidence = ({"preserve_source_rows": True} if client.id == "binance"
+                else {"closed_only": True, "preserve_duplicates": True})
     # 原生页可以缺槽。按预期槽位翻页，保留各页证据并避免跨缺口补值。
     for opening in range(start, close, page_size * step):
         yield client.fetch_ohlcv(
             instrument["symbol"], timeframe.lower(), since=opening * 1000, until=close * 1000,
             limit=min(page_size, (close - opening) // step), instrument_id=instrument["instrument_id"],
-            closed_only=True, preserve_duplicates=True,
+            **evidence,
         )
 
 
@@ -234,19 +218,18 @@ def read_window(instrument, timeframe, as_of):
         reasons = ("unsupported_api_family",)
     else:
         try:
-            if venue == "binance":
-                raw = _binance_rows(instrument, timeframe, close, start)
-                source = f"binance:{'fapi/v1' if kind == 'swap' else 'api/v3'}/klines"
-                volume_verified = True
+            assert_fd_available("market summary native klines")
+            client = CryptoDataSource.for_exchange(venue, kind).exchange
+            if timeframe.lower() not in client.timeframes:
+                reasons = ("unsupported_timeframe",)
             else:
-                assert_fd_available("market summary native klines")
-                client = CryptoDataSource.for_exchange(venue, kind).exchange
-                if timeframe.lower() not in client.timeframes:
-                    reasons = ("unsupported_timeframe",)
-                else:
+                volume_verified = venue == "binance"
+                if not volume_verified:
                     source = f"{venue}:native-rest/{kind}"
-                    for page in _native_pages(client, instrument, timeframe, close, start):
-                        raw.extend(page)
+                for page in _native_pages(client, instrument, timeframe, close, start):
+                    raw.extend(page)
+                if volume_verified:
+                    source = f"binance:{'fapi/v1' if kind == 'swap' else 'api/v3'}/klines"
             fetched_at = utc_text(datetime.now(timezone.utc).timestamp())
         except Exception as exc:
             if is_fd_exhaustion(exc):

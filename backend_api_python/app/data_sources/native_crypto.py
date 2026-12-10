@@ -546,7 +546,11 @@ class NativeCryptoPublicClient:
         *,
         instrument_id: str = "",
         preserve_duplicates: bool = False,
+        preserve_source_rows: bool = False,
     ) -> List[List[Any]]:
+        # Binance 原始行用于由调用方核验收盘时间和成交量，保留源记录及顺序。
+        if preserve_source_rows and self.id != "binance":
+            raise NativeCryptoAPIError("Raw OHLCV rows are only supported for Binance")
         if timeframe not in self.timeframes:
             raise NativeCryptoAPIError(f"Unsupported timeframe {timeframe} on {self.id}")
         limit = max(
@@ -574,6 +578,10 @@ class NativeCryptoPublicClient:
                 params["startTime"] = int(since)
                 params["endTime"] = page_end
             rows = self._get(host + path, params)
+            if preserve_source_rows:
+                if not isinstance(rows, list):
+                    raise NativeCryptoAPIError("Binance returned an invalid K-line response")
+                return rows
             parsed = [[int(row[0]), _float(row[1]), _float(row[2]), _float(row[3]), _float(row[4]), _float(row[5])] for row in rows]
         elif self.id == "okx":
             bar = {"1h": "1H", "2h": "2H", "4h": "4H", "6h": "6H", "12h": "12H", "1d": "1D", "1w": "1W"}.get(timeframe, timeframe)
