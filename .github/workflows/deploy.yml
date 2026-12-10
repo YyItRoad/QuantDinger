@@ -6,7 +6,7 @@ on:
         description: Read-only preflight or update the HTTP backend
         required: true
         type: choice
-        options: [preflight, deploy]
+        options: [preflight, deploy, verify]
       image_tag:
         description: Backend image tag from main (for deploy)
         required: false
@@ -61,6 +61,51 @@ jobs:
               compose+=(-f "$file")
             done
             "${compose[@]}" config --quiet
+            if [[ "$PHASE" == verify ]]; then
+              docker exec -i quantdinger-mcp python - <<'PYVERIFY'
+            import asyncio
+            import json
+            import os
+
+            import httpx
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+
+            async def verify():
+                headers = {"Authorization": "Bearer " + os.environ["QUANTDINGER_MCP_AUTH_TOKEN"]}
+                async with httpx.AsyncClient(headers=headers, timeout=75) as client:
+                    async with streamable_http_client("http://127.0.0.1:7800/mcp", http_client=client) as (reader, writer, _):
+                        async with ClientSession(reader, writer) as session:
+                            await session.initialize()
+                            tools = (await session.list_tools()).tools
+                            summary = next(tool for tool in tools if tool.name == "get_market_summary")
+                            assert summary.annotations.readOnlyHint
+                            response = await session.call_tool(summary.name, {
+                                "items": [
+                                    {"symbol": "BTC/USDT", "timeframes": ["4H"]},
+                                    {"symbol": "BTC/USDT", "exchange_id": "binance", "market_type": "swap", "timeframes": ["4H"]},
+                                ],
+                                "bar_format": "compact",
+                            })
+                            if response.isError:
+                                raise RuntimeError("Production MCP call returned a tool error")
+                            data = json.loads(response.content[0].text)
+                            if data.get("error"):
+                                raise RuntimeError(f"Agent Gateway response error, status={data.get('status')}")
+                            assert len(data["items"]) == 2
+                            for item in data["items"]:
+                                period = item["periods"]["4H"]
+                                quality = period["quality"]
+                                print("series", item["request_index"], quality["status"], quality["source"],
+                                      quality["valid_count"], quality["actual_close_at"], quality.get("reasons", []))
+                                assert quality["valid_count"] > 0
+                                assert period["volume"]["relative_to_prev_20"] is not None
+                            print("production_mcp_summary_verified=true")
+
+            asyncio.run(asyncio.wait_for(verify(), timeout=90))
+            PYVERIFY
+              exit 0
+            fi
             if [[ "$PHASE" == preflight ]]; then
               docker ps --filter "label=com.docker.compose.project=$project" \
                 --format '{{.Names}} {{.Image}} {{.Status}}'
