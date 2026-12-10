@@ -211,7 +211,7 @@ def read_window(instrument, timeframe, as_of):
         return window_from_rows((), instrument, timeframe, as_of, source=None,
                                 reasons=("unsupported_api_family",))
 
-    # 精确产品沿用 Agent K 线参数。走默认行情时多取一根，供丢弃未收盘数据。
+    # 精确产品已对齐收盘边界。默认行情让适配器按其日历检查收盘，并留一根缓冲。
     limit = WINDOW_BARS + LOOKBACK_BARS
     if venue:
         close = completed_candle_open(as_of.timestamp(), timeframe, venue, kind) + TIMEFRAMES[timeframe]
@@ -220,7 +220,7 @@ def read_window(instrument, timeframe, as_of):
     else:
         close = int(as_of.timestamp())
         limit += 1
-        product = {}
+        product = {"closed_only": True}
     try:
         rows = KlineService().get_kline(
             market=instrument["market"], symbol=instrument["symbol"], timeframe=timeframe,
