@@ -63,7 +63,7 @@
 
 用 `get_catalog_product()` 获取产品并核对精确路由。用 `candle_origin()` 和 `completed_candle_open()` 处理交易所原生周线和其他周期。固定 `as_of` 后，取最近应收盘时点及之前的 119 个槽位，再取紧邻前置 1 根供 TR 使用。数据源可能带回正在形成的 K 线时多取一根。按时间槽核对周期、价格、缺口和重复，缺口不拼接为连续历史。UTC ISO 8601 用于截止时间、收盘和极值时刻，K 线开盘时间用 Unix 秒。百分点用数值表达，2.5 表示 2.5%；相对成交量等比率用倍数表达。 [行情工厂](../../backend_api_python/app/data_sources/factory.py) · [产品目录](../../backend_api_python/app/services/market/product_catalog.py) · [K 线日历](../../backend_api_python/app/data_sources/candle_calendar.py)
 
-现有标准行情路径会将成交量保留两位小数，部分原生适配器将空值转为 0，个别分页分支会去重。Binance 现货与 USDT 永续复用原生客户端的限流、超时与代理，直接读取对应 REST K 线数组。其他交易所通过已有原生客户端按原生周期分页，保留重复、缺口和收盘确认检查所需的证据。原始成交量精度或单位未核验时返回 `partial`，没有原生周期时报告 `unsupported_timeframe`。与产品类型不匹配的特殊 API 接口族返回 `unsupported_api_family`。旧行情接口、行情分析和交易业务沿用原函数及原口径。未经验证的成交量为 `null`，归类为异常。需要按交易所原始量验收的产品，不能以标准化后的量宣称通过。 [K 线格式化](../../backend_api_python/app/data_sources/base.py) · [原生行情读取](../../backend_api_python/app/data_sources/native_crypto.py)
+现有标准行情路径会将成交量保留两位小数，部分原生适配器将空值转为 0，个别分页分支会去重。行情摘要复用现有交易所原生客户端的 `fetch_ohlcv()` 请求入口及其代理、限流、超时。Binance 现货和 USDT 永续在原有请求入口选择原始行，由摘要校验收盘时间、成交量和重复记录。其他交易所沿用原生周期分页和收盘确认，保留缺口诊断所需的记录。原始成交量精度或单位未核验时返回 `partial`，没有原生周期时报告 `unsupported_timeframe`。与产品类型不匹配的特殊 API 接口族返回 `unsupported_api_family`。旧行情接口、行情分析和交易业务沿用原函数及原口径。未经验证的成交量为 `null`，归类为异常。需要按交易所原始量验收的产品，不能以标准化后的量宣称通过。 [K 线格式化](../../backend_api_python/app/data_sources/base.py) · [原生行情读取](../../backend_api_python/app/data_sources/native_crypto.py)
 
 令 t 是最新有效的已收盘 K 线。零分母或必要数据缺失时返回 `null`。
 

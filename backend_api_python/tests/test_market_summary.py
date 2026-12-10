@@ -102,23 +102,50 @@ def test_venue_boundary_and_open_bar_exclusion(timeframe, close_at, step):
     assert result['price']['close'] == 220
 
 
-def test_raw_binance_read_preserves_zero_and_missing(monkeypatch):
+@pytest.mark.parametrize(('kind', 'endpoint'), [
+    ('swap', 'https://fapi.binance.com/fapi/v1/klines'),
+    ('spot', 'https://api.binance.com/api/v3/klines'),
+])
+def test_raw_binance_read_preserves_source_evidence(monkeypatch, kind, endpoint):
+    from app.data_sources.crypto import CryptoDataSource
+    from app.data_sources.native_crypto import NativeCryptoPublicClient
+
+    native_client = NativeCryptoPublicClient('binance', kind)
     data = [[*row, row[0] + STEP * 1000 - 1] for row in rows()]
     data[-3][6] -= 1000
     data[-2][5] = '0'
     data[-1][5] = None
+    data.insert(-1, data[-2])
     calls = []
-    def fetch(instrument, timeframe, expected_close, window_start):
-        calls.append((instrument['instrument_id'], timeframe, expected_close, window_start))
+    requests = []
+    fetch_ohlcv = native_client.fetch_ohlcv
+
+    def fetch(*args, **kwargs):
+        calls.append((args, kwargs))
+        return fetch_ohlcv(*args, **kwargs)
+
+    def get(url, params):
+        requests.append((url, params))
         return data
-    monkeypatch.setattr('app.market.source._binance_rows', fetch)
-    result = calculate_period(read_window(product(), '4H', AS_OF), 5, True)
-    assert calls == [('BTCUSDT', '4H', CLOSE, CLOSE - 121 * STEP)]
+
+    class Source:
+        exchange = native_client
+
+    monkeypatch.setattr(CryptoDataSource, 'for_exchange', lambda *args: Source())
+    monkeypatch.setattr(native_client, 'fetch_ohlcv', fetch)
+    monkeypatch.setattr(native_client, '_get', get)
+    result = calculate_period(read_window(product(market_type=kind), '4H', AS_OF), 5, True)
+    assert calls and calls[0][1]['preserve_source_rows'] is True
+    assert requests == [(endpoint, dict(symbol='BTCUSDT', interval='4h', limit=121,
+                                         startTime=(CLOSE - 121 * STEP) * 1000,
+                                         endTime=(CLOSE - STEP) * 1000))]
     assert result['recent_bars']['rows'][-2][-1] == 0
     assert result['volume']['current'] is None
-    assert result['quality']['source'] == 'binance:fapi/v1/klines'
+    route = 'fapi/v1' if kind == 'swap' else 'api/v3'
+    assert result['quality']['source'] == f'binance:{route}/klines'
     assert result['quality']['status'] == 'partial'
     assert result['quality']['valid_count'] == 119
+    assert result['quality']['duplicates'] == 1
     assert 'timeframe_mismatch' in result['quality']['reasons']
 
 
