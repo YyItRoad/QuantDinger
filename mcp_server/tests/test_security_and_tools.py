@@ -31,7 +31,7 @@ def fresh_module(monkeypatch):
 
 
 def test_mcp_tool_registry_complete(fresh_module):
-    assert len(fresh_module.MCP_TOOL_NAMES) == 83
+    assert len(fresh_module.MCP_TOOL_NAMES) == 84
     # Every exported name should correspond to a registered @mcp.tool function.
     for name in fresh_module.MCP_TOOL_NAMES:
         assert hasattr(fresh_module, name), f"missing tool function: {name}"
@@ -58,6 +58,22 @@ def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monk
     result = asyncio.run(fresh_module.mcp.call_tool("get_klines", args))
     gateway.assert_called_once_with("/api/agent/v1/klines", params=args)
     assert json.loads(result[0].text) == {"count": 0, "klines": []}
+
+
+def test_klines_batch_is_read_only_and_forwards_mixed_queries(fresh_module, monkeypatch):
+    gateway = Mock(return_value={"items": [], "coverage": {"requested": 3}})
+    monkeypatch.setattr(fresh_module, "_post", gateway)
+    args = {"items": [
+        {"market": "Crypto", "symbol": "BTC/USDT", "timeframe": "4H"},
+        {"market": "Crypto", "symbol": "ETH/USDT", "timeframe": "4H"},
+        {"market": "Crypto", "symbol": "BTC/USDT", "timeframe": "1D",
+         "before_time": 1796817600, "exchange_id": "binance", "market_type": "swap"},
+    ], "bar_format": "compact"}
+    tool = next(tool for tool in asyncio.run(fresh_module.mcp.list_tools()) if tool.name == "get_klines_batch")
+    assert tool.annotations.readOnlyHint
+    result = asyncio.run(fresh_module.mcp.call_tool(tool.name, args))
+    gateway.assert_called_once_with("/api/agent/v1/klines/batch", json=args)
+    assert json.loads(result[0].text) == gateway.return_value
 
 
 def test_market_summary_transports_read_batch(fresh_module, monkeypatch):

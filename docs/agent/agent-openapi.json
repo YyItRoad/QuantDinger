@@ -39,6 +39,265 @@
       }
     },
     "schemas": {
+      "KlineBatchQuery": {
+        "type": "object",
+        "required": [
+          "market",
+          "symbol"
+        ],
+        "properties": {
+          "market": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "timeframe": {
+            "type": "string",
+            "default": "1D"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 300
+          },
+          "before_time": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 253402300799
+          },
+          "exchange_id": {
+            "type": "string"
+          },
+          "market_type": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "swap"
+            ]
+          },
+          "asset_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "instrument_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "KlineBatchRequest": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/KlineBatchQuery"
+            }
+          },
+          "bar_format": {
+            "type": "string",
+            "enum": [
+              "objects",
+              "compact"
+            ],
+            "default": "objects"
+          }
+        }
+      },
+      "KlineBatchResult": {
+        "type": "object",
+        "required": [
+          "items",
+          "coverage"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "request_index",
+                "status",
+                "count",
+                "klines"
+              ],
+              "properties": {
+                "request_index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "empty",
+                    "error"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "klines": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "time",
+                          "open",
+                          "high",
+                          "low",
+                          "close",
+                          "volume"
+                        ],
+                        "properties": {
+                          "time": {
+                            "type": "integer"
+                          },
+                          "open": {
+                            "type": "number"
+                          },
+                          "high": {
+                            "type": "number"
+                          },
+                          "low": {
+                            "type": "number"
+                          },
+                          "close": {
+                            "type": "number"
+                          },
+                          "volume": {
+                            "type": "number",
+                            "nullable": true
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "columns",
+                        "rows"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "columns": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "example": [
+                            "time",
+                            "open",
+                            "high",
+                            "low",
+                            "close",
+                            "volume"
+                          ]
+                        },
+                        "rows": {
+                          "type": "array",
+                          "items": {
+                            "type": "array",
+                            "minItems": 6,
+                            "maxItems": 6,
+                            "items": {
+                              "type": "number",
+                              "nullable": true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "market": {
+                  "type": "string"
+                },
+                "symbol": {
+                  "type": "string"
+                },
+                "timeframe": {
+                  "type": "string"
+                },
+                "exchange_id": {
+                  "type": "string"
+                },
+                "market_type": {
+                  "type": "string"
+                },
+                "instrument_id": {
+                  "type": "string"
+                },
+                "api_family": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "asset_id": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "settle_currency": {
+                  "type": "string",
+                  "nullable": true
+                }
+              }
+            }
+          },
+          "coverage": {
+            "type": "object",
+            "required": [
+              "requested",
+              "ok",
+              "empty",
+              "error"
+            ],
+            "properties": {
+              "requested": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ok": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "empty": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "error": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
       "MarketSummaryProductRequest": {
         "type": "object",
         "description": "Omit all product selectors to use the default K-line route. To select a Crypto product, supply both exchange_id and market_type.",
@@ -2131,6 +2390,70 @@
             }
           },
           "403": { "description": "Market not in token allowlist" }
+        }
+      }
+    },
+    "/api/agent/v1/klines/batch": {
+      "post": {
+        "operationId": "get_klines_batch",
+        "summary": "Read standard OHLCV for multiple queries",
+        "description": "Items use the single K-line query semantics. The sum of requested limits cannot exceed 10000.",
+        "x-scope-class": "R",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KlineBatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Batch results in request order; individual queries may fail.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message",
+                    "data"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "enum": [
+                        0
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/KlineBatchResult"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid batch structure or capacity exceeded."
+          },
+          "401": {
+            "description": "Authentication required."
+          },
+          "403": {
+            "description": "Missing read scope."
+          },
+          "413": {
+            "description": "Request body too large."
+          },
+          "429": {
+            "description": "Rate limited."
+          }
         }
       }
     },

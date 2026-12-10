@@ -42,6 +42,7 @@ MCP_TOOL_NAMES = (
     "list_markets",
     "search_symbols",
     "get_klines",
+    "get_klines_batch",
     "get_market_summary",
     "get_price",
     "list_strategies",
@@ -374,6 +375,29 @@ def get_klines(
         params["before_time"] = int(before_time)
     params.update(_market_data_product(exchange_id, market_type, asset_id, instrument_id))
     return _get("/api/agent/v1/klines", params=params)
+
+
+class KlineBatchQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    market: str
+    symbol: str
+    timeframe: str = "1D"
+    limit: StrictInt = 300
+    before_time: StrictInt | None = None
+    exchange_id: str | None = None
+    market_type: str | None = None
+    asset_id: StrictInt | None = None
+    instrument_id: str | None = None
+
+
+@_tool
+def get_klines_batch(items: list[KlineBatchQuery], bar_format: str = "objects") -> Any:
+    """Read standard OHLCV for up to 20 symbol/timeframe queries in one request (10,000 bars total)."""
+    return _post("/api/agent/v1/klines/batch", json={
+        "items": [item.model_dump(exclude_none=True, exclude_unset=True) for item in items],
+        "bar_format": bar_format,
+    })
 
 
 class MarketSummaryProduct(BaseModel):

@@ -71,6 +71,10 @@ Every mutating W/B/N/T tool requires a caller-generated `idempotency_key`; retri
 
 `get_klines` 和 `get_price` 共用产品参数。查币安 U 本位合约时传 `market=Crypto`、`symbol=NVDA/USDT`、`exchange_id=binance`、`market_type=swap`。可从搜索结果附带 `asset_id` 和交易所的 `instrument_id`，系统会拒绝不一致或有歧义的查询。响应中的 `exchange_id`、`market_type`、`instrument_id`、`settle_currency` 和 `source` 可用于回查来源。报价回退可能使用同合约的分钟线或日线，以 `source` 和 `quote_type` 为准。旧方式继续走默认行情路由。
 
+## 批量读取 K 线
+
+`get_klines_batch` 使用 R 权限。每个 `items` 项沿用 `get_klines` 的参数，对应一个标的和一个周期。同一批可以混查不同标的及周期，最多 20 项、合计请求 10,000 根。默认返回标准 K 线对象，也可传 `bar_format="compact"`。详见[批量 K 线接口](../docs/agent/批量K线MCP接口设计.md)。
+
 ## 批量读取行情摘要
 
 `get_market_summary` 使用 R 权限。`items` 每项可只传 `symbol` 和 `timeframes`，默认市场为 `Crypto`。指定产品时沿用 `get_klines` 的参数，成对传 `exchange_id`、`market_type`，可附带目录中的 `asset_id` 或 `instrument_id`。同批共享 `as_of`，每个产品周期独立返回质量结果。使用 `bar_format="compact"` 获取紧凑 K 线。参见 [M01 行情摘要接口](../docs/agent/行情事实摘要MCP接口设计.md)。
