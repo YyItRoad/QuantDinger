@@ -5,6 +5,7 @@ on:
     branches: [main, master]
     paths:
       - 'backend_api_python/app/openapi/**'
+      - 'backend_api_python/app/routes/quick_trade.py'
       - 'backend_api_python/scripts/export_openapi.py'
       - 'docs/api/**'
       - 'docs/agent/agent-openapi.json'
@@ -14,6 +15,7 @@ on:
     branches: [main, master]
     paths:
       - 'backend_api_python/app/openapi/**'
+      - 'backend_api_python/app/routes/quick_trade.py'
       - 'backend_api_python/scripts/export_openapi.py'
       - 'docs/api/**'
       - 'docs/agent/agent-openapi.json'
