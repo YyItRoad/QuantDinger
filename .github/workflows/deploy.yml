@@ -64,6 +64,7 @@ jobs:
             if [[ "$PHASE" == inspect-close ]]; then
               echo 'agent_audit_utc: time | method | route | scope | http | symbol | side | action | message | ms'
               docker exec -i quantdinger-db sh -c 'PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000" psql -X -qAt -F " | " -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+            SHOW TimeZone;
             SELECT to_char(created_at,'YYYY-MM-DD HH24:MI:SS'), method, route, scope_class, status_code,
                    substring(request_summary#>>'{json,symbol}' from '^[A-Za-z0-9./:_-]{1,40}$'),
                    substring(request_summary#>>'{json,side}' from '^[A-Za-z_]{1,20}$'),
@@ -72,7 +73,7 @@ jobs:
                         ELSE substring(response_summary->>'message' from '^[A-Za-z][A-Za-z0-9_.]{2,96}$') END,
                    duration_ms
               FROM qd_agent_audit
-             WHERE created_at >= (now() AT TIME ZONE 'UTC') - interval '48 hours'
+             WHERE created_at >= now()::timestamp - interval '48 hours'
                AND method = 'POST'
                AND (scope_class = 'T' OR route ~* '(close|stop|quick-trade/orders|exit|reduce)')
              ORDER BY created_at DESC LIMIT 45;
@@ -81,7 +82,7 @@ jobs:
               while read -r container; do
                 echo "log_container=$container"
                 (docker logs --timestamps --since 48h --tail 25000 "$container" 2>&1 || true) |
-                  grep -Ei 'close[-_ ]position|stop[-_ ]and[-_ ]close|reduce[-_ ]only|quick-trade/orders|/strategies/[0-9]+/stop|close_position failed|not enough position|insufficient position|no matching position|unknown tool' |
+                  (grep -Ei 'close[-_ ]position|stop[-_ ]and[-_ ]close|reduce[-_ ]only|quick-trade/orders|/strategies/[0-9]+/stop|close_position failed|not enough position|insufficient position|no matching position|unknown tool' || true) |
                   python3 -c 'import re,sys; rows=[]
             for line in sys.stdin:
                 stamp=re.search(r"^\S+",line)
