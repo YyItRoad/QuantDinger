@@ -16,6 +16,7 @@ WRITE_TOOLS = {
     "send_notification": False,
     "stop_strategy": True,
     "place_quick_order": True,
+    "close_position": True,
     "emergency_stop_trading": True,
     "cancel_job": True,
     "save_indicator": True,

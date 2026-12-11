@@ -12,6 +12,7 @@ exercise the round trip without ever touching exchange credentials.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import math
 import time
@@ -582,6 +583,187 @@ def place_order():
         idempotency_key=request.headers.get("Idempotency-Key"),
     )
     return envelope(result, message="paper-fill")
+
+
+@agent_v1_bp.route("/quick-trade/close-position", methods=["POST"])
+@agent_required(SCOPE_T)
+def close_position():
+    """Agent 平仓入口。通过权限和显式确认后，进入与网页共用的平仓编排。"""
+    from app.routes.quick_trade import execute_quick_trade_close
+    from app.services.live_trading.execution_lock import TradeExecutionBusy, trade_execution_lock
+    from app.services.quick_trade.order_safety import quick_trade_execution_key
+
+    body, err = get_json_or_400()
+    if err:
+        return err
+    fields = {
+        "credential_id", "symbol", "market_type", "position_side", "size", "close_scope",
+        "order_type", "price", "asset_id", "confirm_order", "confirm_live_trading",
+    }
+    if set(body) - fields:
+        return error(400, "Unsupported close fields", http=400)
+    if body.get("confirm_order") is not True or body.get("confirm_live_trading") is not True:
+        return error(400, "confirm_order=true and confirm_live_trading=true are required", http=400)
+    if paper_only():
+        return error(403, "Paper-only tokens cannot close live positions", http=403)
+    if not _live_trading_kill_switch():
+        return error(501, "Live agent trading requires LIVE_TRADING_ENABLED and AGENT_LIVE_TRADING_ENABLED", http=501)
+
+    credential_id = body.get("credential_id")
+    asset_id = body.get("asset_id", 0)
+    symbol = body.get("symbol")
+    market_type = body.get("market_type")
+    side = body.get("position_side", "")
+    order_type = body.get("order_type", "market")
+    scope = body.get("close_scope")
+    size = body.get("size")
+    price = body.get("price")
+    if type(credential_id) is not int or not 0 < credential_id < 2**63:
+        return error(400, "credential_id must be a positive integer", http=400)
+    if type(asset_id) is not int or not 0 <= asset_id < 2**63:
+        return error(400, "asset_id must be a non-negative integer", http=400)
+    if not isinstance(symbol, str) or not 1 <= len(symbol.strip()) <= 64:
+        return error(400, "symbol is required", http=400)
+    symbol = symbol.strip()
+    if market_type not in ("spot", "swap") or side not in ("", "long", "short"):
+        return error(400, "Invalid market_type or position_side", http=400)
+    if ("size" in body) == ("close_scope" in body):
+        return error(400, "Supply either size or close_scope", http=400)
+    if "size" in body and not _valid_close_number(size):
+        return error(400, "size must be a positive finite number", http=400)
+    if "close_scope" in body and (
+        scope not in ("full", "system_tracked") or (scope == "system_tracked" and market_type != "swap")
+    ):
+        return error(400, "Invalid close_scope for this market_type", http=400)
+    if order_type not in ("market", "limit") or (order_type == "limit" and not _valid_close_number(price)):
+        return error(400, "Limit closes require a positive finite price", http=400)
+    if order_type == "market" and "price" in body:
+        return error(400, "price is only supported for limit orders", http=400)
+    if not market_allowed("Crypto") or not instrument_allowed(symbol):
+        return error(403, "Market or instrument not allowed for this token", http=403)
+
+    user_id = current_user_id()
+    request_key = request.headers["Idempotency-Key"].strip()
+    # 同一令牌、路由和幂等键生成同一客户端订单号。交易所适配器继续负责场所格式转换。
+    digest = hashlib.sha256(f"{current_token()['id']}:quick-trade-close:{request_key}".encode()).hexdigest()
+    client_order_id = f"qtc{digest[:20]}"
+    close_body = {
+        "credential_id": credential_id, "symbol": symbol, "asset_id": asset_id,
+        "market_type": market_type, "position_side": side, "order_type": order_type,
+        "size": size or 0, "close_scope": scope or "full", "price": price or 0, "source": "agent_mcp",
+    }
+    try:
+        with trade_execution_lock(quick_trade_execution_key(close_body, user_id=user_id)):
+            # 即使 Gateway 的 started 占用已过期，也先检查原提交意图，不能再次下单。
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """SELECT id, status, exchange_id, exchange_order_id, filled_amount, avg_fill_price, raw_result
+                       FROM qd_quick_trades
+                       WHERE user_id = %s AND credential_id = %s AND market_type = %s
+                         AND client_order_id = %s AND source = 'agent_mcp'
+                         AND raw_result->'_quick_trade'->>'is_close' = 'true'
+                       ORDER BY id DESC LIMIT 1""",
+                    (user_id, credential_id, market_type, client_order_id),
+                )
+                previous = cur.fetchone()
+                cur.close()
+            if previous:
+                if previous["status"] == "submission_unknown":
+                    previous = _recover_close_record(previous, close_body, user_id, client_order_id)
+                return _replay_close_record(previous, close_body, client_order_id)
+            result, status = execute_quick_trade_close(close_body, user_id=user_id, client_order_id=client_order_id)
+    except TradeExecutionBusy:
+        return error(409, "quickTrade.workflow.executionBusy", http=409)
+
+    if result["code"] != 1:
+        # 网页保留原报错文本；Agent 不回传未经筛选的交易所异常或凭证信息。
+        if status >= 500:
+            return error(status, "Quick Trade close could not be prepared", http=status)
+        return error(status, result["msg"], http=status)
+    data = result["data"]
+    if data["status"] == "failed":
+        return error(422, "Close order rejected", details=data, http=422)
+    return envelope(data, message=data["status"], status=status)
+
+
+def _valid_close_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
+def _recover_close_record(row, body, user_id, client_order_id):
+    """过期重放只用原客户端订单号查单；交易所证据缺失时保留未知。"""
+    from app.services.grid.exchange_orders import query_grid_order_fill
+    from app.services.quick_trade.credentials import create_exchange_client
+    from app.services.quick_trade.orders import quick_order_status
+    from app.services.quick_trade.products import build_product_aware_config
+
+    symbol, market_type, credential_id = body["symbol"], body["market_type"], body["credential_id"]
+    observed = {}
+    metadata = (row.get("raw_result") or {}).get("_quick_trade") or {}
+    try:
+        config, product = build_product_aware_config(
+            credential_id, user_id, symbol=symbol, market_type=market_type, source=body,
+        )
+        instrument_id = metadata.get("instrument_id")
+        if config.get("exchange_id") != row["exchange_id"] or (
+            instrument_id and (product or {}).get("instrument_id") != instrument_id
+        ):
+            return row
+        client = create_exchange_client(config, market_type=market_type)
+        filled, avg, venue_status = query_grid_order_fill(
+            client, symbol=symbol, market_type=market_type,
+            exchange_order_id=row["exchange_order_id"] or "", client_order_id=client_order_id,
+            exchange_config=config, details=observed, include_fill_fallback=False,
+        )
+    except Exception as exc:
+        logger.warning("Quick Trade close lookup failed trade_id=%s error=%s", row["id"], type(exc).__name__)
+        return row
+    oid = observed.get("exchange_order_id")
+    if not oid or (not observed.get("status_reported") and filled <= 0) or venue_status == "unknown":
+        return row
+    status = quick_order_status(
+        requested_qty=metadata.get("executable_base_qty") or 0, filled_qty=filled, exchange_status=venue_status,
+    )
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            """UPDATE qd_quick_trades SET exchange_order_id = %s, status = %s,
+                      filled_amount = %s, avg_fill_price = %s, amount = %s
+               WHERE id = %s AND user_id = %s AND status = 'submission_unknown'
+               RETURNING id, status, exchange_id, exchange_order_id, filled_amount, avg_fill_price, raw_result""",
+            (oid, status, filled, avg, filled * avg, row["id"], user_id),
+        )
+        updated = cur.fetchone()
+        cur.close()
+        db.commit()
+    return updated or row
+
+
+def _replay_close_record(row, body, client_order_id):
+    metadata = (row.get("raw_result") or {}).get("_quick_trade") or {}
+    status = row["status"]
+    unknown = status == "submission_unknown"
+    data = {
+        "trade_id": row["id"], "client_order_id": client_order_id,
+        "exchange_id": row["exchange_id"], "exchange_order_id": row["exchange_order_id"] or None,
+        "status": status,
+        "symbol": body["symbol"], "market_type": body["market_type"],
+        "position_side": metadata.get("close_side"), "close_scope": metadata.get("close_scope"),
+        "requested_size": metadata.get("agent_requested_size", metadata.get("requested_base_qty")),
+        "submitted_size": metadata.get("executable_base_qty"),
+        "filled_size": None if unknown else float(row["filled_amount"] or 0),
+        "avg_price": None if unknown else float(row["avg_fill_price"] or 0),
+        "remaining_size": metadata.get("remaining_size"), "close_complete": metadata.get("close_complete"),
+    }
+    if status == "failed":
+        return error(422, "Close order rejected", details=data, http=422)
+    return envelope(data, message=status, status=202 if unknown else 200)
 
 
 @agent_v1_bp.route("/quick-trade/kill-switch", methods=["POST"])

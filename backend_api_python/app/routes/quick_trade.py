@@ -1182,21 +1182,21 @@ def _quick_trade_net_base_qty(
 @quick_trade_blp.arguments(QuickTradeCloseRequestSchema, location="json")
 @serialized_quick_trade_close
 def close_position(body):
-    """
-    Close an existing position.
-    
-    Body JSON:
-      credential_id  (int)    - saved exchange credential ID
-      symbol         (str)    - e.g. "BTC/USDT"
-      market_type    (str)    - "swap" / "spot" (default: swap)
-      size           (float)  - position size to close (optional, defaults to full position)
-      close_scope    (str)    - "full" (default) or "system_tracked" (swap only: min(position, net from qd_quick_trades))
-      position_side  (str)    - optional "long" / "short"; required when both directions exist for the same symbol
-      source         (str)    - "ai_radar" / "ai_analysis" / "indicator" / "manual"
-    """
+    """网页平仓入口保留既有校验、锁和响应格式。"""
+    payload, status = execute_quick_trade_close(body, user_id=g.user_id)
+    response = jsonify(payload)
+    return response if status == 200 else (response, status)
+
+
+def execute_quick_trade_close(body, *, user_id, client_order_id=""):
+    """网页及 Agent 在取得同一执行锁后，沿用既有的平仓查询、下单和记账流程。"""
+    agent_close = bool(client_order_id)
+    record_id = None
+    submission = {}
+    exchange_order_id = ""
+    sending = False
     request_started = time.monotonic()
     try:
-        user_id = g.user_id
         credential_id = int(body.get("credential_id") or 0)
         symbol = str(body.get("symbol") or "").strip()
         market_type = str(body.get("market_type") or "swap").strip().lower()
@@ -1204,7 +1204,7 @@ def close_position(body):
         order_type = str(body.get("order_type") or "market")
         limit_price = float(body.get("price") or 0)
         if order_type == "limit" and (not math.isfinite(limit_price) or limit_price <= 0):
-            return jsonify({"code": 0, "msg": "quickTrade.workflow.invalidExitPrice"}), 400
+            return {"code": 0, "msg": "quickTrade.workflow.invalidExitPrice"}, 400
         source = str(body.get("source") or "manual").strip()
         close_scope_raw = str(body.get("close_scope") or body.get("closeScope") or "full").strip().lower()
         if close_scope_raw in ("system", "system_tracked", "quick_trade", "app"):
@@ -1214,9 +1214,9 @@ def close_position(body):
         
         # ---- validation ----
         if not credential_id:
-            return jsonify({"code": 0, "msg": "Missing credential_id"}), 400
+            return {"code": 0, "msg": "Missing credential_id"}, 400
         if not symbol:
-            return jsonify({"code": 0, "msg": "Missing symbol"}), 400
+            return {"code": 0, "msg": "Missing symbol"}, 400
         
         if market_type in ("futures", "future", "perp", "perpetual"):
             market_type = "swap"
@@ -1232,11 +1232,17 @@ def close_position(body):
         )
         exchange_id = (exchange_config.get("exchange_id") or "").strip().lower()
         if not exchange_id:
-            return jsonify({"code": 0, "msg": "Invalid credential: missing exchange_id"}), 400
+            return {"code": 0, "msg": "Invalid credential: missing exchange_id"}, 400
 
-        qt_rej = _reject_quick_trade_if_desktop_broker(exchange_id)
-        if qt_rej is not None:
-            return qt_rej
+        if not is_supported_crypto_exchange(exchange_id):
+            return {"code": 0, "msg": "Quick Trade currently supports crypto exchange API keys only."}, 400
+
+        if agent_close and body.get("asset_id"):
+            # 目录 ID 可以独立解析资产；Agent 的授权标的必须和该 ID 指向同一产品。
+            asset = (resolved_product or {}).get("asset") or {}
+            if (str(asset.get("market") or "").lower() != "crypto"
+                    or str(asset.get("symbol") or "").strip().upper() != symbol.upper()):
+                return {"code": 0, "msg": "asset_id does not match the authorized symbol"}, 400
 
         client = create_exchange_client(exchange_config, market_type=market_type)
 
@@ -1267,16 +1273,14 @@ def close_position(body):
             position = matches[0]
         elif len(matches) > 1:
             if want_side in ("long", "short"):
-                return jsonify({"code": 0, "msg": "quickTrade.workflow.positionChanged"}), 409
+                return {"code": 0, "msg": "quickTrade.workflow.positionChanged"}, 409
             else:
-                return jsonify(
-                    {
-                        "code": 0,
-                        "msg": "Both long and short positions exist for this symbol. Set position_side to long or short.",
-                    }
-                ), 400
+                return {
+                    "code": 0,
+                    "msg": "Both long and short positions exist for this symbol. Set position_side to long or short.",
+                }, 400
         if not position:
-            return jsonify({"code": 0, "msg": f"No position found for {symbol}"}), 404
+            return {"code": 0, "msg": f"No position found for {symbol}"}, 404
 
         position_side = str(position.get("side") or "").strip().lower()
         position_size = float(position.get("size") or 0)
@@ -1284,10 +1288,10 @@ def close_position(body):
             exchange_config = {**exchange_config, "margin_mode": position["margin_mode"]}
         
         if position_size <= 0:
-            return jsonify({"code": 0, "msg": "Position size is zero or invalid"}), 400
+            return {"code": 0, "msg": "Position size is zero or invalid"}, 400
         
         if close_scope == "system_tracked" and market_type != "swap":
-            return jsonify({"code": 0, "msg": "system_tracked close_scope is only supported for swap/perp"}), 400
+            return {"code": 0, "msg": "system_tracked close_scope is only supported for swap/perp"}, 400
 
         tracked_net = 0.0
         if close_scope == "system_tracked":
@@ -1295,12 +1299,10 @@ def close_position(body):
                 user_id, credential_id, symbol, market_type, position_side=position_side
             )
             if tracked_net <= 0:
-                return jsonify(
-                    {
-                        "code": 0,
-                        "msg": "No filled Quick Trade volume found for this symbol; use full close or check history.",
-                    }
-                ), 400
+                return {
+                    "code": 0,
+                    "msg": "No filled Quick Trade volume found for this symbol; use full close or check history.",
+                }, 400
 
         # Determine close size
         if close_size > 0:
@@ -1320,7 +1322,7 @@ def close_position(body):
         if actual_close_size > position_size:
             actual_close_size = position_size
         if actual_close_size <= 0:
-            return jsonify({"code": 0, "msg": "Close size is zero"}), 400
+            return {"code": 0, "msg": "Close size is zero"}, 400
 
         if market_type == "spot":
             from app.services.live_trading.spot_sizing import clamp_spot_close_quantity
@@ -1329,12 +1331,10 @@ def close_position(body):
                 client, symbol=symbol, requested_qty=actual_close_size
             )
             if adjusted <= 0:
-                return jsonify(
-                    {
-                        "code": 0,
-                        "msg": "strategyRuntime.spotBalanceInsufficient",
-                    }
-                ), 400
+                return {
+                    "code": 0,
+                    "msg": "strategyRuntime.spotBalanceInsufficient",
+                }, 400
             if spot_meta.get("adjusted"):
                 logger.info(
                     "quick_trade spot close adjusted: symbol=%s requested=%s final=%s meta=%s",
@@ -1362,14 +1362,53 @@ def close_position(body):
         )
         
         if market_type == "spot" and position_side != "long":
-            return jsonify({"code": 0, "msg": "Spot market only supports closing long positions"}), 400
+            return {"code": 0, "msg": "Spot market only supports closing long positions"}, 400
         if position_side not in {"long", "short"}:
-            return jsonify({"code": 0, "msg": f"Unknown position side: {position_side}"}), 400
+            return {"code": 0, "msg": f"Unknown position side: {position_side}"}, 400
 
-        timestamp_suffix = str(int(time.time()))[-6:]
-        uuid_suffix = uuid.uuid4().hex[:8]
-        client_order_id = f"qtc{timestamp_suffix}{uuid_suffix}"
+        ledger_fields = {
+            "user_id": user_id, "credential_id": credential_id, "exchange_id": exchange_id,
+            "symbol": symbol, "side": "sell" if position_side == "long" else "buy",
+            "order_type": order_type, "leverage": float(position.get("leverage") or 1),
+            "market_type": market_type, "tp_price": 0, "sl_price": 0, "source": source,
+        }
+        if agent_close:
+            submission = {
+                "client_order_id": client_order_id,
+                "exchange_id": exchange_id,
+                "symbol": symbol,
+                "market_type": market_type,
+                "position_side": position_side,
+                "close_scope": close_scope,
+                "requested_size": close_size or actual_close_size,
+                "submitted_size": status_close_size,
+                "filled_size": None,
+                "avg_price": None,
+                "remaining_size": None,
+                "close_complete": None,
+            }
+            # 网关过期重占用时只回读已落库的提交意图。该记录存在即禁止再次送单。
+            pending_metadata = {
+                "is_close": True, "close_side": position_side, "close_scope": close_scope,
+                "client_order_id": client_order_id, "requested_base_qty": actual_close_size,
+                "executable_base_qty": status_close_size,
+                "agent_requested_size": submission["requested_size"],
+                "margin_mode": exchange_config.get("margin_mode"),
+                "instrument_id": (resolved_product or {}).get("instrument_id"),
+            }
+            record_id = _record_quick_trade(
+                **ledger_fields, amount=0, price=limit_price,
+                status="submission_unknown", exchange_order_id="", filled=0, avg_price=0, error_msg="",
+                raw_result={"_quick_trade": pending_metadata}, client_order_id=client_order_id,
+            )
+            if not record_id:
+                return {"code": 0, "msg": "Could not persist close order before submission"}, 503
+        else:
+            timestamp_suffix = str(int(time.time()))[-6:]
+            uuid_suffix = uuid.uuid4().hex[:8]
+            client_order_id = f"qtc{timestamp_suffix}{uuid_suffix}"
 
+        sending = True
         if order_type == "limit":
             from app.services.pending_orders.live_order_phases import place_live_limit_order
             result = place_live_limit_order(
@@ -1385,6 +1424,7 @@ def close_position(body):
                 client=client, position_side=position_side, symbol=symbol, amount=actual_close_size,
                 market_type=market_type, exchange_config=exchange_config, client_order_id=client_order_id,
             )
+        sending = False
         logger.info(
             "Quick Trade close acknowledged exchange=%s elapsed_ms=%.1f",
             exchange_id,
@@ -1396,6 +1436,8 @@ def close_position(body):
         filled = float(getattr(result, "filled", 0) or 0)
         avg_fill = float(getattr(result, "avg_price", 0) or 0)
         raw = getattr(result, "raw", {}) or {}
+        if agent_close and not exchange_order_id and filled <= 0:
+            return _unknown_close_result(record_id, submission)
 
         # Bound optional fill polling; the order reconciler owns later updates.
         commission = 0.0
@@ -1506,6 +1548,13 @@ def close_position(body):
             "retry_close_size": retry_close_size,
         }
 
+        if agent_close:
+            raw_record["_quick_trade"].update({
+                "client_order_id": client_order_id,
+                "agent_requested_size": submission["requested_size"],
+                "margin_mode": exchange_config.get("margin_mode"),
+            })
+
         # ---- calculate USDT amount for recording ----
         # Convert base asset quantity to USDT amount for consistent recording
         # amount (USDT) = base_qty * price
@@ -1520,34 +1569,28 @@ def close_position(body):
         
         # ---- record trade ----
         trade_id = _record_quick_trade(
-            user_id=user_id,
-            credential_id=credential_id,
-            exchange_id=exchange_id,
-            symbol=symbol,
-            side="sell" if position_side == "long" else "buy",  # Opposite of position side
-            order_type=order_type,
+            **ledger_fields,
             amount=usdt_amount,  # Record USDT amount, not base asset quantity
             price=limit_price if order_type == "limit" else avg_fill,
-            leverage=float(position.get("leverage") or 1),
-            market_type=market_type,
-            tp_price=0,
-            sl_price=0,
             status=status,
             exchange_order_id=exchange_order_id,
             filled=filled,
             avg_price=avg_fill,
             error_msg="",
-            source=source,
             raw_result=raw_record,
             commission=commission,
             commission_ccy=commission_ccy,
             commission_quote=commission_quote,
+            **({"client_order_id": client_order_id, "record_id": record_id} if agent_close else {}),
         )
-        
-        return jsonify({
+        if agent_close and not trade_id:
+            return _unknown_close_result(record_id, submission, exchange_order_id)
+
+        return {
             "code": 1,
             "msg": "Position closed successfully",
             "data": {
+                **({**submission, "filled_size": filled} if agent_close else {}),
                 "trade_id": trade_id,
                 "exchange_order_id": exchange_order_id,
                 "filled": filled,
@@ -1561,19 +1604,60 @@ def close_position(body):
                 "close_complete": close_complete,
                 "retry_close_size": retry_close_size,
             },
-        })
-        
+        }, 200
+
     except Exception as e:
-        logger.error(f"close_position failed: {e}")
-        logger.error(traceback.format_exc())
+        if agent_close:
+            logger.warning("Agent Quick Trade close failed trade_id=%s error=%s", record_id, type(e).__name__)
+        else:
+            logger.error(f"close_position failed: {e}")
+            logger.error(traceback.format_exc())
+        if record_id:
+            if exchange_order_id:
+                # 已收到 ACK 时保留订单号，原有对账器可继续核验状态及成交。
+                _record_quick_trade(
+                    **ledger_fields, amount=0, price=limit_price, status="submitted",
+                    exchange_order_id=exchange_order_id, filled=filled, avg_price=avg_fill,
+                    error_msg="", raw_result={"_quick_trade": pending_metadata},
+                    client_order_id=client_order_id, record_id=record_id,
+                )
+            if sending:
+                from app.services.pending_orders.error_classification import classify_exchange_order_error
+
+                category = classify_exchange_order_error(e)["category"]
+                # 只有已知的交易所或本地校验拒绝才结案。连接中断与无法分类的异常保留未知。
+                if category not in {"transport", "exchange_rejected"}:
+                    saved = _record_quick_trade(
+                        **ledger_fields, amount=0, price=limit_price, status="failed",
+                        exchange_order_id="", filled=0, avg_price=0, error_msg=category,
+                        raw_result={"_quick_trade": pending_metadata}, client_order_id=client_order_id,
+                        record_id=record_id,
+                    )
+                    if saved:
+                        return {
+                            "code": 1, "msg": "Close order rejected",
+                            "data": {**submission, "trade_id": record_id, "exchange_order_id": None,
+                                     "status": "failed", "reason": category},
+                        }, 200
+            return _unknown_close_result(record_id, submission, exchange_order_id)
         err_str = str(e)
+        if agent_close and err_str == "Credential not found or access denied":
+            return {"code": 0, "msg": "Credential not found or access denied"}, 404
         if err_str.startswith("strategyV2."):
-            return jsonify({"code": 0, "msg": err_str}), 400
+            return {"code": 0, "msg": err_str}, 400
         hint = parse_trade_error_hint(err_str)
         resp: Dict[str, Any] = {"code": 0, "msg": err_str}
         if hint:
             resp["error_hint"] = hint
-        return jsonify(resp), 500
+        return resp, 500
+
+
+def _unknown_close_result(record_id, submission, exchange_order_id=""):
+    return {
+        "code": 1, "msg": "Close submission outcome is unknown; check the original order",
+        "data": {**submission, "trade_id": record_id, "exchange_order_id": exchange_order_id or None,
+                 "status": "submission_unknown"},
+    }, 202
 
 
 @quick_trade_blp.route('/cancel-order', methods=['POST'])

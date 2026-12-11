@@ -56,6 +56,7 @@ Never place an agent token in prompts, logs, screenshots, source control, or MCP
 | `list_position_management_trade_history`, `get_position_management_trade_history` | R | 按账户读取持仓管理归档列表与详情；[使用说明](../docs/agent/持仓管理交易历史_MCP.md) |
 | Signal-alert tools | N | Notification task lifecycle and confirmed delivery evaluation |
 | `place_quick_order` | T | Confirmed order with token notional caps |
+| `close_position` | T | Confirmed live Quick Trade position close |
 | `list_portfolio_positions`, `list_paper_orders` | R | Portfolio and paper-order reads |
 | `emergency_stop_trading`, `cancel_open_paper_orders` | T | Emergency cancellation and T-token revocation |
 

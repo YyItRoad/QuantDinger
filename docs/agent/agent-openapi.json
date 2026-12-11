@@ -1746,6 +1746,35 @@
           "updated_at":  { "type": "string" }
         }
       },
+      "QuickTradeCloseResponse": {
+        "type": "object",
+        "required": ["code", "message", "data"],
+        "properties": {
+          "code": { "type": "integer", "enum": [0] },
+          "message": { "type": "string" },
+          "data": {
+            "type": "object",
+            "required": ["trade_id", "client_order_id", "status", "symbol", "market_type", "position_side"],
+            "properties": {
+              "trade_id": { "type": "integer" },
+              "client_order_id": { "type": "string" },
+              "exchange_order_id": { "type": "string", "nullable": true },
+              "exchange_id": { "type": "string" },
+              "symbol": { "type": "string" },
+              "market_type": { "type": "string" },
+              "position_side": { "type": "string", "enum": ["long", "short"] },
+              "close_scope": { "type": "string", "enum": ["full", "system_tracked"] },
+              "status": { "type": "string", "enum": ["submitted", "partially_filled", "filled", "cancelled", "submission_unknown"] },
+              "requested_size": { "type": "number", "nullable": true, "description": "Requested base-asset size before exchange and balance caps." },
+              "submitted_size": { "type": "number", "nullable": true, "description": "Intended executable base-asset size; does not confirm acceptance." },
+              "filled_size": { "type": "number", "nullable": true },
+              "avg_price": { "type": "number", "nullable": true },
+              "remaining_size": { "type": "number", "nullable": true },
+              "close_complete": { "type": "boolean", "nullable": true }
+            }
+          }
+        }
+      },
       "OrderRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -3222,6 +3251,52 @@
         "parameters": [{ "in": "header", "name": "Idempotency-Key", "required": true, "schema": { "type": "string", "maxLength": 120 } }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OrderRequest" } } } },
         "responses": { "200": { "description": "OK (paper fill or live order)" }, "400": { "description": "Invalid order payload" }, "403": { "description": "Scope/instrument denied" }, "409": { "description": "Entry blocked by trade discipline. details.reason identifies the failed check." }, "501": { "description": "Live-capable token used while AGENT_LIVE_TRADING_ENABLED is disabled" } }
+      }
+    },
+    "/api/agent/v1/quick-trade/close-position": {
+      "post": {
+        "summary": "Close an existing live Quick Trade position",
+        "description": "Uses existing Quick Trade market and limit close execution. Accepts either a positive base-asset size or an explicit close scope. The account credential determines the exchange. Reuse the same idempotency key for the same request and review Agent Quick Trade history if the submission outcome is unknown.",
+        "x-scope-class": "T",
+        "parameters": [{ "in": "header", "name": "Idempotency-Key", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 120 } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["credential_id", "symbol", "market_type", "confirm_order", "confirm_live_trading"],
+                "oneOf": [{ "required": ["size"] }, { "required": ["close_scope"] }],
+                "properties": {
+                  "credential_id": { "type": "integer", "minimum": 1 },
+                  "symbol": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "asset_id": { "type": "integer", "minimum": 0 },
+                  "market_type": { "type": "string", "enum": ["spot", "swap"] },
+                  "position_side": { "type": "string", "enum": ["long", "short"] },
+                  "size": { "type": "number", "minimum": 0, "exclusiveMinimum": true },
+                  "close_scope": { "type": "string", "enum": ["full", "system_tracked"], "description": "system_tracked is available for swaps only." },
+                  "order_type": { "type": "string", "enum": ["market", "limit"], "default": "market" },
+                  "price": { "type": "number", "minimum": 0, "exclusiveMinimum": true, "description": "Required for limit closes and omitted for market closes." },
+                  "confirm_order": { "type": "boolean", "enum": [true] },
+                  "confirm_live_trading": { "type": "boolean", "enum": [true] }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Known order state including submitted, partially_filled, filled or cancelled. A fill does not by itself establish that the entire position is closed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuickTradeCloseResponse" } } } },
+          "202": { "description": "Submission outcome unknown. The result includes trade_id and client_order_id for reconciliation.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuickTradeCloseResponse" } } } },
+          "400": { "description": "Invalid request, missing confirmation, or ambiguous position side" },
+          "401": { "description": "Invalid Agent Token" },
+          "403": { "description": "Trading permission, paper-only, or allowlist restriction" },
+          "404": { "description": "No matching position or credential unavailable" },
+          "409": { "description": "Execution busy, position changed, or idempotency conflict" },
+          "422": { "description": "Close explicitly rejected" },
+          "501": { "description": "Agent live trading is disabled" },
+          "503": { "description": "Idempotency or close persistence unavailable" }
+        }
       }
     },
     "/api/agent/v1/quick-trade/kill-switch": {

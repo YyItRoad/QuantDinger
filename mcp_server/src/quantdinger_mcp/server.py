@@ -12,7 +12,7 @@ import sys
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, StrictInt
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -50,6 +50,7 @@ MCP_TOOL_NAMES = (
     "runtime_overview",
     "stop_strategy",
     "place_quick_order",
+    "close_position",
     "emergency_stop_trading",
     "list_jobs",
     "get_job",
@@ -274,7 +275,7 @@ mcp = FastMCP(
     instructions=(
         "Tools for the QuantDinger self-hosted quant platform. "
         "All tools are tenant-scoped via the configured agent token. "
-        "Live order placement is available only through place_quick_order with "
+        "Live orders use place_quick_order or close_position with "
         "T scope, confirm_order=true, and confirm_live_trading=true when the "
         "token is not paper-only. Server-side live trading flags still apply. "
         "Runtime overview is available, and stop_strategy can stop a tenant-owned "
@@ -564,6 +565,57 @@ def place_quick_order(
         payload["trailing_activation_pct"] = float(trailing_activation_pct)
     headers = _idempotency_headers(idempotency_key)
     return _post("/api/agent/v1/quick-trade/orders", json=payload, headers=headers)
+
+
+@_tool
+def close_position(
+    credential_id: int,
+    symbol: str,
+    market_type: str,
+    position_side: str | None = None,
+    size: float | None = None,
+    close_scope: str | None = None,
+    order_type: str = "market",
+    price: float | None = None,
+    asset_id: int | None = None,
+    idempotency_key: str = "",
+    confirm_order: StrictBool = False,
+    confirm_live_trading: StrictBool = False,
+) -> Any:
+    """Close a live Quick Trade position (T scope). Supply base size or an explicit close scope."""
+    if not confirm_order or not confirm_live_trading:
+        return {
+            "error": True,
+            "status": 400,
+            "body": {"message": "After explicit user approval, set confirm_order=true and confirm_live_trading=true."},
+        }
+
+    payload = {
+        "credential_id": credential_id, "symbol": symbol, "market_type": market_type,
+        "order_type": order_type, "confirm_order": True, "confirm_live_trading": True,
+    }
+    payload.update({
+        key: value
+        for key, value in {
+            "position_side": position_side, "size": size, "close_scope": close_scope,
+            "price": price, "asset_id": asset_id,
+        }.items()
+        if value is not None
+    })
+    result = _post("/api/agent/v1/quick-trade/close-position", json=payload,
+                   headers=_idempotency_headers(idempotency_key))
+    # 交易请求超时后可能已经受理，保留原幂等键和订单查询路径。
+    if isinstance(result, dict) and result.get("status") in (502, 503, 504):
+        return {
+            "error": True,
+            "status": result["status"],
+            "body": {
+                "message": "Close outcome could not be confirmed. Check Agent Quick Trade history before proceeding.",
+                "retriable": False,
+                "idempotency_key": idempotency_key,
+            },
+        }
+    return result
 
 
 @_tool
