@@ -8,7 +8,7 @@
 
 | 输入和操作 | 预期结果及验收方式 |
 | --- | --- |
-| Binance 凭证，XAU/USDT 或 XAG/USDT，`swap`、1 倍、市价卖出 | Mock 目录和行情确认调用 Binance 永续原生产品，额度预留收到请求基础数量乘以对应价格，提交函数由 Mock 接管。 |
+| Binance 凭证，XAU/USDT 或 XAG/USDT，`swap`、1 倍、市价卖出 | Mock 行情确认调用 Binance 永续原生产品，额度预留收到请求基础数量乘以对应价格，提交函数由 Mock 接管。 |
 | 永续无报价，只有现货报价或日线收盘价 | 拒绝且不预留额度、不提交。Mock 验证不会使用其他产品的价格。 |
 | 报价为零、非有限值，或品种后缀与执行产品冲突 | 拒绝，Mock 验证未调用提交。 |
 | 不属于当前用户的凭证、没有 T 权限、实盘开关关闭 | 沿用相应拒绝，Mock 验证未提交。 |
@@ -39,7 +39,7 @@ flowchart TD
 ## 详细设计与复用
 
 - 市价单在 `app/routes/agent_v1/quick_trade.py` 内复用 `build_exchange_config`，按当前用户读取凭证一次，使风控和现有执行路径共享同一份凭证。产品别名、杠杆默认规则和保证金配置沿用原下单逻辑。限价单继续在额度校验后读取凭证。交易所来自凭证，MCP 和 Agent HTTP 请求均无需增加字段。
-- 复用 `parse_crypto_identifier`、`get_catalog_product` 和 `KlineService.get_realtime_price`。符号明确指定了冲突的交易所或产品时拒绝。目录确认原生编号时用精确产品行情，以避免用到底层现货或标的股票。目录无记录时使用已绑定交易所和产品的原生行情，仍禁止去其他场所或产品取价。有效报价需要是正有限数，拒绝日线回退。保留纸面分支的 `_last_price`。
+- 复用 `parse_crypto_identifier`、交易所执行适配器的符号转换和 `KlineService.get_realtime_price`。识别出冲突的交易所或产品时拒绝。行情请求携带下单使用的原生编号，行情层无法切换报价币对。非原生 spot/swap 行情的凭证在额度预留前拒绝。有效报价需要是正有限数，拒绝日线回退。保留纸面分支的 `_last_price`。
 - 保留原名义价值预算公式 `请求基础数量 × 参考价`，金额不除以杠杆。继续使用原额度预留、完成状态、保护校验、审计与失败处理。交易所精度与最小门槛由既有 Binance 适配器执行。市价单依据数量步进向下对齐，同时检查最小数量和数量精度，按归一后的数量和标记价格校验最低名义价值。公开规则见 [Binance U 本位合约过滤器](https://developers.binance.com/zh-CN/docs/products/derivatives-trading-usds-futures/common-definition)。
 - 止损仍由 `sl_price` 明确请求，保护模块用已成交数量及成交均价处理。Binance 使用 `/fapi/v1/algoOrder` 的 `STOP_MARKET`，按标记价触发。失败沿用 `protection_status` 与 `protection_error` 并持久化，避免重新提交开仓。见 [Binance 条件单接口](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)。
 - 预计只需要修改 Agent 后端路由、相应 Mock 测试和本文档。仅部署后端 API，无接口、MCP 镜像或数据库迁移要求。任何验证均使用 Mock 或隔离模拟环境。
@@ -50,7 +50,7 @@ flowchart TD
 实盘请求通过 T 权限、白名单、幂等和开关检查
 市价按用户加载交易凭证，解析有效 market_type 与 exchange_id
 核对符号与执行产品，优先使用同交易所同产品的 ticker
-    目录给出原生编号时精确查询
+    以执行适配器生成的原生编号精确查询
     同产品分钟行情可依现有服务回退
     无可用正有限价格或只得到日线价格时返回 400
 限价使用有效的 limit_price
@@ -64,6 +64,6 @@ flowchart TD
 
 ## 实现与回归记录
 
-以生产发布所用的远端 `main`（`43d3d853`）为基线。新增的 XAU/USDT 用例在修改前复现原 HTTP 400，修改后使用 Mock 的 Binance 永续报价完成额度校验。市价风控在复用 `get_realtime_price` 时跳过该服务的报价缓存，目录命中时传入原生编号，目录无记录时仍限定同一交易所及产品。
+以生产发布所用的远端 `main`（`43d3d853`）为基线。新增的 XAU/USDT 用例在修改前复现原 HTTP 400，修改后使用 Mock 的 Binance 永续报价完成额度校验。市价风控在复用 `get_realtime_price` 时跳过该服务的报价缓存，按执行适配器规则生成原生编号，限定同一交易所及产品。
 
-开关与额度、XAU/XAG 永续、交易纪律、数量和交易所最低名义价值、原生保护及现货数量回归合计 155 项通过。适配器用例中的数量步进和最低名义价值为模拟值，现场阈值未在本次运行中验证。所有下单调用均被拦截。
+开关与额度、XAU/XAG 永续、交易纪律、数量和交易所最低名义价值、原生保护及现货数量回归包含合入前发现的产品回退和非法限价用例。适配器用例中的数量步进和最低名义价值为模拟值，现场阈值未在本次运行中验证。所有下单调用均被拦截。

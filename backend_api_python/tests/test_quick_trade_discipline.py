@@ -178,7 +178,6 @@ def test_agent_http_contract_for_paper_and_blocked_entry(runtime, monkeypatch, p
     monkeypatch.setattr(agent_trade, "paper_only", lambda: paper)
     monkeypatch.setattr(agent_trade, "_live_trading_kill_switch", lambda: True)
     monkeypatch.setattr(agent_trade, "_last_price", Mock(return_value=100))
-    monkeypatch.setattr("app.services.market.product_catalog.get_catalog_product", Mock(return_value=None))
     monkeypatch.setattr(agent_trade._kline, "get_realtime_price", Mock(return_value={"price": 100, "source": "ticker"}))
     monkeypatch.setattr(agent_trade, "_reserve_live_notional", Mock(return_value=(True, {})))
     finish = Mock()

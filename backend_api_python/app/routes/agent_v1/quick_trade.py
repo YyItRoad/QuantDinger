@@ -232,14 +232,20 @@ def _live_market_type(body: dict) -> str:
 
 
 def _live_market_price(symbol: str, exchange_id: str, market_type: str) -> float:
-    from app.services.market.product_catalog import get_catalog_product
+    from app.services.live_trading import symbols
 
-    # 行情固定在执行交易所及产品。原生编号来自同一范围的目录，未收录时仍使用原生行情。
-    product = dict(market="Crypto", symbol=symbol, exchange_id=exchange_id, market_type=market_type)
-    row = get_catalog_product(**product, require_unique=True)
-    instrument_id = row.get("instrument_id") if row and row.get("api_family") == market_type else None
+    # 用下单适配器的转换规则明确指定原生编号，阻止行情层搜索其他报价币对。
+    native_symbol = {
+        "binance": symbols.to_binance_futures_symbol,
+        "bitget": symbols.to_bitget_um_symbol,
+        "bybit": symbols.to_bybit_symbol,
+        "okx": symbols.to_okx_swap_inst_id if market_type == "swap" else symbols.to_okx_spot_inst_id,
+        "gate": symbols.to_gate_currency_pair,
+        "htx": symbols.to_htx_contract_code if market_type == "swap" else symbols.to_htx_spot_symbol,
+    }[exchange_id]
     quote = _kline.get_realtime_price(
-        **product, instrument_id=instrument_id, exact_product=True, force_refresh=True,
+        market="Crypto", symbol=symbol, exchange_id=exchange_id, market_type=market_type,
+        instrument_id=native_symbol(symbol), exact_product=True, force_refresh=True,
     ) or {}
     # 日线回退可用于研究，不能作为实盘市价单的参考价。
     if quote.get("source") == "kline_1d":
@@ -513,12 +519,12 @@ def place_order():
         return error(400, "qty must be a positive number")
     if order_type not in {"market", "limit"}:
         return error(400, "order_type must be 'market' or 'limit'")
-    if order_type == "limit":
-        try:
-            if float(body.get("limit_price") or 0) <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            return error(400, "limit_price is required for limit orders")
+    try:
+        limit_price = float(body.get("limit_price") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return error(400, "Invalid limit_price")
+    if order_type == "limit" and limit_price <= 0:
+        return error(400, "limit_price is required for limit orders")
 
     from app.services.quick_trade.protection_policy import protection_error_code, protection_values
     try:
@@ -559,7 +565,7 @@ def place_order():
     if not paper_only():
         user_id = current_user_id()
         # 限价单仍按限价预留额度，只有市价单需要提前加载执行凭证来确定行情源。
-        reference_price = float(body.get("limit_price") or 0)
+        reference_price = limit_price if order_type == "limit" else 0.0
         credential_config = None
         if order_type == "market":
             from app.services.market_context import parse_crypto_identifier
@@ -575,8 +581,13 @@ def place_order():
                 if not is_supported_crypto_exchange(exchange_id):
                     raise ValueError("Quick Trade currently supports crypto exchange API keys only.")
                 market_type = _live_market_type(body)
+                api_family = str(credential_config.get("api_family") or market_type).strip().lower()
+                if api_family != market_type:
+                    raise ValueError("A current market price is required to enforce live notional limits")
                 canonical, symbol_market_type, symbol_exchange = parse_crypto_identifier(symbol)
                 pair = symbol.lower().removeprefix("crypto:").split("@", 1)[0]
+                if "/" not in canonical:
+                    raise ValueError("Live market orders require a symbol with an explicit quote currency")
                 if market.lower() != "crypto":
                     raise ValueError("Live market orders require the Crypto market")
                 if symbol_exchange and symbol_exchange != exchange_id:

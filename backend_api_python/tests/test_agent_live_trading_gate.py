@@ -33,7 +33,6 @@ def test_agent_live_trading_is_enabled_only_when_both_switches_are_on(monkeypatc
 @pytest.fixture
 def market_order(monkeypatch):
     from app.services.live_trading import execution_lock
-    from app.services.market import product_catalog
     from app.services.quick_trade import credentials
 
     monkeypatch.setattr(quick_trade, "market_allowed", lambda _: True)
@@ -50,11 +49,9 @@ def market_order(monkeypatch):
     mocks.submit = Mock(return_value={"status": "filled"})
     mocks.quote = Mock(return_value={"price": 3732.99, "source": "ticker"})
     mocks.candles = Mock(return_value=[])
-    mocks.catalog = Mock(return_value=None)
     mocks.reserve = Mock(return_value=(True, {}))
     mocks.finish = Mock()
     monkeypatch.setattr(credentials, "build_exchange_config", mocks.credential)
-    monkeypatch.setattr(product_catalog, "get_catalog_product", mocks.catalog)
     monkeypatch.setattr(quick_trade._kline, "get_realtime_price", mocks.quote)
     monkeypatch.setattr(quick_trade._kline, "get_kline", mocks.candles)
     monkeypatch.setattr(quick_trade, "_place_live_order", mocks.submit)
@@ -79,15 +76,11 @@ def market_order(monkeypatch):
 def test_live_market_order_uses_actual_perpetual_price(market_order, symbol):
     place, mocks = market_order
     instrument_id = symbol.replace("/", "")
-    mocks.catalog.return_value = {"instrument_id": instrument_id, "api_family": "swap"}
 
     response = place(symbol=symbol)
 
     assert response.status_code == 200, response.get_json()
     mocks.credential.assert_called_once_with(1, 7)
-    mocks.catalog.assert_called_once_with(
-        market="Crypto", symbol=symbol, exchange_id="binance", market_type="swap", require_unique=True,
-    )
     mocks.quote.assert_called_once_with(
         market="Crypto", symbol=symbol, exchange_id="binance", market_type="swap",
         instrument_id=instrument_id, exact_product=True, force_refresh=True,
@@ -120,7 +113,7 @@ def test_live_market_order_rejects_conflicting_symbol_before_price(market_order)
     place, mocks = market_order
 
     assert place(symbol="XAU/USDT@binance:spot").status_code == 400
-    for operation in (mocks.catalog, mocks.quote, mocks.candles, mocks.reserve, mocks.submit):
+    for operation in (mocks.quote, mocks.candles, mocks.reserve, mocks.submit):
         operation.assert_not_called()
 
 
@@ -129,7 +122,7 @@ def test_live_market_order_rejects_unowned_credential_before_price(market_order)
     mocks.credential.side_effect = ValueError("Credential not found or access denied")
 
     assert place().status_code == 400
-    for operation in (mocks.catalog, mocks.quote, mocks.candles, mocks.reserve, mocks.submit):
+    for operation in (mocks.quote, mocks.candles, mocks.reserve, mocks.submit):
         operation.assert_not_called()
 
 
@@ -150,7 +143,7 @@ def test_live_limit_order_uses_limit_price_without_quote(market_order):
 
     assert place(order_type="limit", limit_price=3700).status_code == 200
     mocks.reserve.assert_called_once_with(pytest.approx(0.0026788 * 3700))
-    for operation in (mocks.credential, mocks.catalog, mocks.quote, mocks.candles):
+    for operation in (mocks.credential, mocks.quote, mocks.candles):
         operation.assert_not_called()
     mocks.submit.assert_called_once()
 
@@ -175,3 +168,24 @@ def test_binance_xau_market_order_checks_normalized_quantity(min_qty, expected):
         client.place_market_order(symbol="XAU/USDT", side="SELL", quantity=0.0026788)
 
     client._signed_request.assert_not_called()
+
+
+def test_live_market_order_rejects_non_native_product_family(market_order):
+    place, mocks = market_order
+    mocks.credential.return_value = {"exchange_id": "bitget", "api_family": "reality"}
+
+    response = place(market_type="spot")
+
+    assert response.status_code == 400
+    mocks.quote.assert_not_called()
+    mocks.reserve.assert_not_called()
+    mocks.submit.assert_not_called()
+
+
+def test_live_market_order_rejects_invalid_optional_limit_price(market_order):
+    place, mocks = market_order
+
+    assert place(limit_price="invalid").status_code == 400
+    mocks.credential.assert_not_called()
+    mocks.reserve.assert_not_called()
+    mocks.submit.assert_not_called()
