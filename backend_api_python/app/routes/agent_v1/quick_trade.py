@@ -222,7 +222,35 @@ class EntryDisciplineBlocked(ValueError):
     pass
 
 
-def _place_live_order(*, body: dict, user_id: int) -> dict:
+def _live_market_type(body: dict) -> str:
+    market_type = (body.get("market_type") or body.get("marketType") or "").strip().lower()
+    if market_type in ("futures", "future", "perp", "perpetual"):
+        return "swap"
+    if market_type in ("spot", "swap"):
+        return market_type
+    return "swap" if int(body.get("leverage") or 1) > 1 else "spot"
+
+
+def _live_market_price(symbol: str, exchange_id: str, market_type: str) -> float:
+    from app.services.market.product_catalog import get_catalog_product
+
+    # 行情固定在执行交易所及产品。原生编号来自同一范围的目录，未收录时仍使用原生行情。
+    product = dict(market="Crypto", symbol=symbol, exchange_id=exchange_id, market_type=market_type)
+    row = get_catalog_product(**product, require_unique=True)
+    instrument_id = row.get("instrument_id") if row and row.get("api_family") == market_type else None
+    quote = _kline.get_realtime_price(
+        **product, instrument_id=instrument_id, exact_product=True, force_refresh=True,
+    ) or {}
+    # 日线回退可用于研究，不能作为实盘市价单的参考价。
+    if quote.get("source") == "kline_1d":
+        return 0.0
+    try:
+        return float(quote.get("price") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _place_live_order(*, body: dict, user_id: int, credential_config: dict | None = None) -> dict:
     credential_id = int(body.get("credential_id") or body.get("credentialId") or 0)
     market = (body.get("market") or "").strip()
     symbol = (body.get("symbol") or "").strip()
@@ -231,13 +259,9 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
     qty = float(body.get("qty") or body.get("quantity") or body.get("amount") or 0)
     limit_price = body.get("limit_price") or body.get("limitPrice") or body.get("price")
     limit_price_f = float(limit_price or 0)
-    market_type = (body.get("market_type") or body.get("marketType") or "").strip().lower()
+    market_type = _live_market_type(body)
     leverage = int(body.get("leverage") or 1)
     margin_mode = (body.get("margin_mode") or body.get("marginMode") or "").strip().lower()
-    if market_type in ("futures", "future", "perp", "perpetual"):
-        market_type = "swap"
-    if market_type not in ("spot", "swap"):
-        market_type = "swap" if leverage > 1 else "spot"
     entry_reason = normalize_entry_reason(
         body.get("entry_reason", ""), required=market_type == "swap" or side == "buy",
     )
@@ -265,7 +289,11 @@ def _place_live_order(*, body: dict, user_id: int) -> dict:
         cfg_overrides["margin_mode"] = "isolated"
         cfg_overrides["td_mode"] = "isolated"
 
-    exchange_config = build_exchange_config(credential_id, user_id, cfg_overrides)
+    exchange_config = (
+        {**credential_config, **cfg_overrides}
+        if credential_config is not None
+        else build_exchange_config(credential_id, user_id, cfg_overrides)
+    )
     exchange_id = (exchange_config.get("exchange_id") or "").strip().lower()
     if not exchange_id:
         raise ValueError("Invalid credential: missing exchange_id")
@@ -529,12 +557,45 @@ def place_order():
         )
 
     if not paper_only():
-        reference_price = float(body.get("limit_price") or 0) if order_type == "limit" else float(
-            _last_price(market, symbol) or 0
-        )
-        if reference_price <= 0:
-            return error(400, "A current market price is required to enforce live notional limits")
+        user_id = current_user_id()
+        # 限价单仍按限价预留额度，只有市价单需要提前加载执行凭证来确定行情源。
+        reference_price = float(body.get("limit_price") or 0)
+        credential_config = None
+        if order_type == "market":
+            from app.services.market_context import parse_crypto_identifier
+            from app.services.quick_trade.credentials import build_exchange_config
+            from app.services.quick_trade.symbols import is_supported_crypto_exchange
+
+            try:
+                credential_id = int(body.get("credential_id") or 0)
+                if not credential_id:
+                    raise ValueError("credential_id is required for live agent trading")
+                credential_config = build_exchange_config(credential_id, user_id)
+                exchange_id = (credential_config.get("exchange_id") or "").strip().lower()
+                if not is_supported_crypto_exchange(exchange_id):
+                    raise ValueError("Quick Trade currently supports crypto exchange API keys only.")
+                market_type = _live_market_type(body)
+                canonical, symbol_market_type, symbol_exchange = parse_crypto_identifier(symbol)
+                pair = symbol.lower().removeprefix("crypto:").split("@", 1)[0]
+                if market.lower() != "crypto":
+                    raise ValueError("Live market orders require the Crypto market")
+                if symbol_exchange and symbol_exchange != exchange_id:
+                    raise ValueError("marketData.cryptoExchangeConflict")
+                if (symbol_market_type and symbol_market_type != market_type) or (":" in pair and market_type != "swap"):
+                    raise ValueError("marketData.cryptoProductConflict")
+                if canonical != symbol and not instrument_allowed(canonical):
+                    return error(403, f"Instrument not allowed: {canonical}", http=403)
+                body["symbol"] = canonical
+                reference_price = _live_market_price(canonical, exchange_id, market_type)
+            except ValueError as exc:
+                return error(400, str(exc), http=400)
+            except Exception as exc:
+                logger.error("Agent live quick trade price preparation failed: %s", type(exc).__name__)
+                return error(500, "live quick_trade failed", http=500)
+
         notional = qty_f * reference_price
+        if reference_price <= 0 or not math.isfinite(notional):
+            return error(400, "A current market price is required to enforce live notional limits")
         reserved, limit_state = _reserve_live_notional(notional)
         if not reserved:
             return error(
@@ -546,8 +607,8 @@ def place_order():
         try:
             from app.services.quick_trade.order_safety import quick_trade_execution_key
             from app.services.live_trading.execution_lock import trade_execution_lock
-            with trade_execution_lock(quick_trade_execution_key(body, user_id=current_user_id())):
-                result = _place_live_order(body=body, user_id=current_user_id())
+            with trade_execution_lock(quick_trade_execution_key(body, user_id=user_id)):
+                result = _place_live_order(body=body, user_id=user_id, credential_config=credential_config)
         except EntryDisciplineBlocked as exc:
             from app.trade_discipline.entry_guard import BLOCKED
 

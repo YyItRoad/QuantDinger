@@ -171,12 +171,15 @@ def test_agent_live_entry_uses_same_guard(runtime):
 def test_agent_http_contract_for_paper_and_blocked_entry(runtime, monkeypatch, paper):
     from contextlib import nullcontext
 
+    monkeypatch.setattr("app.services.live_trading.execution_lock.trade_execution_lock", lambda _: nullcontext())
     monkeypatch.setattr(agent_trade, "market_allowed", Mock(return_value=True))
     monkeypatch.setattr(agent_trade, "instrument_allowed", Mock(return_value=True))
     monkeypatch.setattr(agent_trade, "with_idempotency", lambda *_: nullcontext(None))
     monkeypatch.setattr(agent_trade, "paper_only", lambda: paper)
     monkeypatch.setattr(agent_trade, "_live_trading_kill_switch", lambda: True)
     monkeypatch.setattr(agent_trade, "_last_price", Mock(return_value=100))
+    monkeypatch.setattr("app.services.market.product_catalog.get_catalog_product", Mock(return_value=None))
+    monkeypatch.setattr(agent_trade._kline, "get_realtime_price", Mock(return_value={"price": 100, "source": "ticker"}))
     monkeypatch.setattr(agent_trade, "_reserve_live_notional", Mock(return_value=(True, {})))
     finish = Mock()
     monkeypatch.setattr(agent_trade, "_finish_live_notional", finish)
