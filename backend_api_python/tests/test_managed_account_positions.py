@@ -1,6 +1,8 @@
 """持仓管理页只读查询现有策略仓位的接口契约。"""
 
 import inspect
+
+import pytest
 from decimal import Decimal
 
 from flask import Flask, g
@@ -121,7 +123,10 @@ def test_managed_positions_requires_credential_id():
     }
 
 
-def test_position_snapshot_uses_lightweight_management_service(monkeypatch):
+@pytest.mark.parametrize("method,operation", [
+    ("GET", "read_position_snapshot"), ("POST", "sync_position_snapshot"),
+])
+def test_position_snapshot_separates_read_and_sync(monkeypatch, method, operation):
     app = Flask(__name__)
     expected = {
         "swap_positions": [{"symbol": "BTC/USDT", "size": 1}],
@@ -137,12 +142,15 @@ def test_position_snapshot_uses_lightweight_management_service(monkeypatch):
         return expected
 
     monkeypatch.setattr(
-        "app.services.live_trading.account_snapshot.fetch_managed_positions_snapshot",
+        f"app.services.live_trading.position_snapshot_store.{operation}",
         fake_snapshot,
     )
-    with app.test_request_context("/api/account/position-snapshot?credential_id=7"):
+    args = {"credential_id": 7, "user_id": 99}
+    options = {"json": args} if method == "POST" else {"query_string": args}
+    with app.test_request_context("/api/account/position-snapshot", method=method, **options):
         g.user_id = 3
-        response = inspect.unwrap(routes.get_managed_position_snapshot)()
+        endpoint = routes.sync_managed_position_snapshot if method == "POST" else routes.get_managed_position_snapshot
+        response = inspect.unwrap(endpoint)()
 
     assert calls == [(3, 7)]
     assert response.get_json() == {
@@ -150,3 +158,11 @@ def test_position_snapshot_uses_lightweight_management_service(monkeypatch):
         "msg": "success",
         "data": expected,
     }
+
+@pytest.mark.parametrize("body", [None, [], {"credential_id": -1}, {"credential_id": True}])
+def test_invalid_sync_credential(body):
+    app = Flask(__name__)
+    with app.test_request_context("/api/account/position-snapshot", method="POST", json=body):
+        g.user_id = 3
+        _, status = inspect.unwrap(routes.sync_managed_position_snapshot)()
+        assert status == 400

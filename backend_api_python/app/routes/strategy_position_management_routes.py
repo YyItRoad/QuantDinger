@@ -45,37 +45,55 @@ def get_position_management_trade_history():
         }), 500
 
 
+_CREDENTIAL_SCHEMA = {"type": "integer", "minimum": 1}
+
+
 @strategy_blp.route('/account/position-snapshot', methods=['GET'])
+@strategy_blp.doc(security=[{"HumanJWT": []}], parameters=[
+    {"in": "query", "name": "credential_id", "required": True, "schema": _CREDENTIAL_SCHEMA},
+])
 @login_required
 def get_managed_position_snapshot():
-    """只读取持仓管理页面需要的现货和合约仓位，不查询挂单。"""
-    credential_id = request.args.get('credential_id', type=int)
-    if not credential_id:
-        return jsonify({
-            'code': 0,
-            'msg': 'Missing credential_id',
-            'data': {'swap_positions': [], 'spot_positions': [], 'open_orders': []},
-        }), 400
-    try:
-        from app.services.live_trading.account_snapshot import (
-            fetch_managed_positions_snapshot,
-        )
+    """从数据库读取登录用户的现货和合约持仓，不访问交易所。"""
+    return _position_snapshot(request.args.get("credential_id"), refresh=False)
 
-        snap = fetch_managed_positions_snapshot(
-            user_id=int(g.user_id),
-            credential_id=int(credential_id),
-        )
-        msg = str(snap.get('error') or '')
-        if not msg and snap.get('warnings'):
-            msg = str(snap['warnings'][0])
-        return jsonify({'code': 1, 'msg': msg or 'success', 'data': snap})
+
+@strategy_blp.route('/account/position-snapshot', methods=['POST'])
+@strategy_blp.doc(security=[{"HumanJWT": []}], requestBody={
+    "required": True, "content": {"application/json": {"schema": {
+        "type": "object", "required": ["credential_id"], "properties": {"credential_id": _CREDENTIAL_SCHEMA},
+    }}},
+})
+@login_required
+def sync_managed_position_snapshot():
+    """主动同步当前账户现货与合约，整批保存后返回数据库回查结果。"""
+    body = request.get_json(silent=True)
+    return _position_snapshot(body.get("credential_id") if isinstance(body, dict) else None, refresh=True)
+
+
+def _position_snapshot(value, *, refresh):
+    from app.services.live_trading.position_snapshot_store import (
+        SnapshotUnavailable, read_position_snapshot, sync_position_snapshot,
+    )
+
+    value = str(value)
+    if not value.isascii() or not value.isdigit() or len(value) > 10 or int(value) <= 0:
+        return jsonify(code=0, msg="invalid_credential_id", data=None), 400
+    try:
+        # 只使用登录身份，服务层校验凭证归属。失败不回退到旧仓位冒充同步成功。
+        operation = sync_position_snapshot if refresh else read_position_snapshot
+        snapshot = operation(user_id=int(g.user_id), credential_id=int(value))
+        response = jsonify(code=1, msg="success", data=snapshot)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+    except PermissionError:
+        return jsonify(code=0, msg="credential_not_found", data=None), 404
+    except SnapshotUnavailable as exc:
+        logger.warning("position_snapshot rejected credential=%s reason=%s", value, exc)
+        return jsonify(code=0, msg=str(exc), data=None), 409
     except Exception:
-        logger.exception("get_managed_position_snapshot failed")
-        return jsonify({
-            'code': 0,
-            'msg': '同步交易所持仓失败',
-            'data': {'swap_positions': [], 'spot_positions': [], 'open_orders': []},
-        }), 500
+        logger.exception("position_snapshot failed credential=%s refresh=%s", value, refresh)
+        return jsonify(code=0, msg="position_snapshot_unavailable", data=None), 503
 
 
 @strategy_blp.route('/account/managed-positions', methods=['GET'])

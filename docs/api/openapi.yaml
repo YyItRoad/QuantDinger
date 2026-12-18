@@ -5878,10 +5878,52 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HumanSuccessEnvelope'
-      summary: 只读取持仓管理页面需要的现货和合约仓位，不查询挂单。
+      summary: 从数据库读取登录用户的现货和合约持仓，不访问交易所。
       tags:
       - Account
+      security:
+      - HumanJWT: []
+      parameters:
+      - in: query
+        name: credential_id
+        required: true
+        schema:
+          type: integer
+          minimum: 1
       operationId: getApiAccountPositionSnapshot
+      x-visibility: internal
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: 主动同步当前账户现货与合约，整批保存后返回数据库回查结果。
+      tags:
+      - Account
+      security:
+      - HumanJWT: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - credential_id
+              properties:
+                credential_id:
+                  type: integer
+                  minimum: 1
+      operationId: postApiAccountPositionSnapshot
       x-visibility: internal
   /api/account/managed-positions:
     get:
