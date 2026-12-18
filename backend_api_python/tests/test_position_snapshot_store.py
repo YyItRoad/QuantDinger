@@ -1,13 +1,10 @@
 """持仓快照的服务边界与隔离 PostgreSQL 验收。"""
-import os
-from pathlib import Path
 from unittest.mock import Mock
-from uuid import uuid4
 
 import pytest
 
 from app.services.live_trading import position_snapshot_store as store
-from app.utils import db_postgres
+from tests.test_trade_plan_app import full_app, login
 
 
 def snapshot(market, size=1):
@@ -26,61 +23,50 @@ def test_incomplete_snapshot_cannot_replace_positions(changes):
         store._legs(dict(snapshot("swap"), **changes), "swap")
 
 
-@pytest.fixture
-def isolated_pg(monkeypatch):
-    # 仅显式指定本地 socket 时运行。每次独立 schema，使用仓库原表定义，不接项目数据库。
-    socket = os.getenv("QD_TEST_PG_SOCKET")
-    if not socket or not Path(socket).is_absolute():
-        pytest.skip("requires QD_TEST_PG_SOCKET and PGPORT")
-    from psycopg2.pool import ThreadedConnectionPool
-    schema = "test_snapshot_" + uuid4().hex
-    pool = ThreadedConnectionPool(1, 4, host=socket, dbname="postgres",
-                                  options=f"-c search_path={schema} -c timezone=UTC")
-    monkeypatch.setattr(db_postgres, "_connection_pool", pool)
-    ddl = (Path(__file__).parents[1] / "migrations/init.sql").read_text()
-    start = ddl.index("CREATE TABLE IF NOT EXISTS qd_account_positions (")
-    conn = pool.getconn()
-    try:
-        with conn, conn.cursor() as cur:
-            cur.execute(f"CREATE SCHEMA {schema}")
-            cur.execute("CREATE TABLE qd_users(id int PRIMARY KEY)")
-            cur.execute("INSERT INTO qd_users VALUES (3)")
-            cur.execute("CREATE TABLE qd_exchange_credentials(id int PRIMARY KEY, user_id int)")
-            cur.execute("INSERT INTO qd_exchange_credentials VALUES (7, 3), (8, 3)")
-            cur.execute(ddl[start:ddl.index(";", start)])
-        yield conn
-    finally:
-        with conn, conn.cursor() as cur:
-            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        pool.closeall()
-
-
-def test_persist_read_rollback_scope_and_lock(monkeypatch, isolated_pg):
+def test_persist_read_rollback_scope_and_lock(monkeypatch, full_app):
+    client, db, password, _ = full_app
+    with db.cursor() as cur:
+        cur.execute("""INSERT INTO qd_exchange_credentials(id,user_id,exchange_id,encrypted_config)
+            VALUES (7,3,'binance','fixture'), (8,3,'binance','fixture')""")
+    headers = login(client, "plan-admin", password)
+    url = "/api/account/position-snapshot"
     account = dict(user_id=3, credential_id=7)
     fetch = Mock(side_effect=lambda **kw: snapshot(kw["market_type"]))
     monkeypatch.setattr(store, "fetch_target_position_snapshot", fetch)
     read = store.read_position_snapshot
     sync = store.sync_position_snapshot
-    assert read(**account)["fetched_at"] is None
+    assert client.get(url + "?credential_id=7", headers=headers).get_json()["data"]["fetched_at"] is None
     with pytest.raises(PermissionError):
         sync(user_id=9, credential_id=7)
     fetch.assert_not_called()
-    sync(**account)
+    response = client.post(url, headers=headers, json={"credential_id": 7})
+    assert response.status_code == 200 and response.get_json()["data"]["swap_positions"]
     sync(**account)
     assert len(read(**account)["swap_positions"]) == 1
     assert float(read(**account)["swap_positions"][0]["leverage"]) == 5
     assert not read(user_id=3, credential_id=8)["swap_positions"]
-    # 第一桶已写入，第二桶失败必须整批回滚。
+    # 合约已写入但现货失败时必须整批回滚。数量被数据库截断时也不能上报成功。
+    fetch.side_effect = [snapshot("swap", 0.000000001)]
+    with pytest.raises(store.SnapshotUnavailable, match="position_size_mismatch"):
+        sync(**account, market_type="swap")
+    assert read(**account)["swap_positions"][0]["size"] == 1
     fetch.side_effect = [snapshot("swap", 2), dict(snapshot("spot"), partial=True)]
     with pytest.raises(store.SnapshotUnavailable):
         sync(**account)
     assert read(**account)["swap_positions"][0]["size"] == 1
     fetch.reset_mock()
-    with isolated_pg, isolated_pg.cursor() as cur:
+    # full_app 管理连接默认自动提交，显式开启事务才能在另一个连接测试冲突。
+    with db, db.cursor() as cur:
         assert store.try_account_position_lock(cur, 3, 7, "swap")
         with pytest.raises(store.SnapshotUnavailable, match="sync_busy"):
             sync(**account)
         fetch.assert_not_called()
+    fetch.side_effect = [snapshot("swap", 0.1 + 0.2)]
+    sync(**account, market_type="swap")
+    fetch.reset_mock()
+    saved = client.get(url + "?credential_id=7", headers=headers).get_json()["data"]
+    assert saved["swap_positions"][0]["size"] == 0.3
+    fetch.assert_not_called()
     fetch.side_effect = [snapshot("swap", 0)]
     assert not sync(**account, market_type="swap")["swap_positions"]
     assert read(**account)["spot_positions"]

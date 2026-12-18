@@ -5,13 +5,13 @@ GET 只查库。POST 刷新所选账户的现货和合约，定时观察只刷�
 """
 from contextlib import closing
 from datetime import timezone
-from decimal import Decimal
-from math import isfinite
+from math import isclose, isfinite
 
 from app.services.live_trading.account_positions import (
     AccountLegSnapshot, list_account_positions, sync_account_positions, try_account_position_lock,
 )
 from app.services.live_trading.account_snapshot import fetch_target_position_snapshot
+from app.services.live_trading.leg_context import inst_id_for_symbol
 from app.utils.db import get_db_transaction
 from app.utils.logger import get_logger
 
@@ -46,9 +46,12 @@ def _read(user_id, credential_id, market_type=None):
             stamp = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc)
             result["fetched_at"] = max(result["fetched_at"] or 0, int(stamp.timestamp()))
         # 只返回页面及纪律需要的字段。空仓没有可恢复的时间，不能用查询时间代替。
-        result[f"{market}_positions"].append({key: row.get(key) for key in (
-            "market_type", "symbol", "inst_id", "side", "size", "entry_price", "mark_price", "leverage",
-        )})
+        item = {key: row[key] for key in ("market_type", "symbol", "inst_id", "side")}
+        # 保持原快照的数值类型，避免 Decimal 被 JSON 编码成带固定小数位的字符串。
+        for field in ("size", "entry_price", "mark_price", "leverage"):
+            if row.get(field) is not None:
+                item[field] = float(row[field])
+        result[f"{market}_positions"].append(item)
     return result
 
 
@@ -74,8 +77,10 @@ def _legs(snapshot, market):
             entry_price=float(row.get("entry_price") or 0), mark_price=float(row.get("mark_price") or 0),
             leverage=float(row["leverage"]) if row.get("leverage") is not None else None,
         )
-        key = (leg.inst_id or leg.symbol, leg.side)
-        if (not leg.symbol or leg.side not in ("long", "short") or key in seen
+        if not leg.inst_id:
+            leg.inst_id = inst_id_for_symbol(leg.symbol, market, snapshot["exchange_id"])
+        key = (leg.inst_id, leg.side)
+        if (not leg.symbol or not leg.inst_id or leg.side not in ("long", "short") or key in seen
                 or row.get("market_type", market) != market or leg.size <= 0
                 or not all(isfinite(n) for n in (leg.size, leg.entry_price, leg.mark_price, leg.leverage or 0))):
             raise SnapshotUnavailable("invalid_position")
@@ -106,11 +111,15 @@ def sync_position_snapshot(*, user_id, credential_id, market_type=None):
             if not sync_account_positions(user_id=user_id, credential_id=credential_id,
                                           exchange_id=snap["exchange_id"], market_type=market, legs=legs):
                 raise SnapshotUnavailable("sync_failed")
-            sizes[market] = sorted(Decimal(str(leg.size)) for leg in legs)
+            sizes[market] = {(leg.inst_id, leg.side): leg.size for leg in legs}
         result = _read(user_id, credential_id, market_type)
         # 数据库数量列有精度限制。若数量被截断或漏写，禁止基于失真的持仓继续纪律检查。
         for market, expected in sizes.items():
-            if sorted(Decimal(str(r["size"])) for r in result[f"{market}_positions"]) != expected:
+            actual = {(r["inst_id"], r["side"]): r["size"] for r in result[f"{market}_positions"]}
+            # 允许现货可用量与冻结量相加时产生的浮点尾差，逐合约、逐方向核对。
+            if actual.keys() != expected.keys() or any(
+                not isclose(actual[key], size, rel_tol=1e-15) for key, size in expected.items()
+            ):
                 raise SnapshotUnavailable("position_size_mismatch")
         if market_type:
             # 成交回放使用交易所实际采集时间和环境，不能用数据库事务开始时间代替。
