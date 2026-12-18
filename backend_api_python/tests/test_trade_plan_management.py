@@ -216,6 +216,8 @@ def test_expiry_is_immediate_without_maintenance_or_read_writes(database):
     row = create(service, card(expires_at=(NOW-timedelta(minutes=1)).isoformat()))
     assert row['effective_lifecycle'] == 'expired' and row['lifecycle'] == 'draft'
     with pytest.raises(PlanError, match='plan_terminal'): change(service, row, 'revise', snapshot=card(), change_reason='revive')
+    with pytest.raises(PlanError, match='invalid_state_transition'):
+        change(service, row, 'state', lifecycle='cancelled', reason='already expired')
     assert service.listing(1, {'lifecycle': 'expired'})['total'] == 1
     assert service.listing(1, {'lifecycle': 'draft'})['total'] == 0
     assert [e['event_type'] for e in service.history(1, row['id'], 'events')['items']] == ['created']

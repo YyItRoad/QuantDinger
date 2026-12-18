@@ -47,6 +47,54 @@ def _authorized(monkeypatch):
     agent_auth._rate_state.clear()
 
 
+def test_universe_members_include_catalog_products_for_current_page(client, monkeypatch):
+    import sqlite3
+    from app.services.market import assets
+    from app.services import universe
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = lambda cursor, values: dict(zip((column[0] for column in cursor.description), values))
+    db.executescript("""
+        CREATE TABLE qd_market_assets(id, market, symbol, name, product_type, underlying_market,
+                                      underlying_symbol, is_active);
+        INSERT INTO qd_market_assets VALUES
+            (13, 'Crypto', 'BNB/USDT', 'BNB', 'crypto', '', '', 1),
+            (7873, 'Crypto', 'BNB/USDT', 'Other BNB', 'tokenized_equity', '', '', 1),
+            (12, 'Crypto', 'AAA/USDT', 'AAA', 'crypto', '', '', 1);
+        CREATE TABLE qd_watchlist(user_id, asset_id);
+        INSERT INTO qd_watchlist VALUES (7, 13), (7, 12), (8, 7873);
+        CREATE TABLE qd_market_symbols(asset_id, exchange, market_type, instrument_id,
+                                       settle_currency, product_type, api_family, product_meta, is_active);
+        INSERT INTO qd_market_symbols VALUES
+            (13, 'binance', 'spot', 'BNBUSDT', '', 'crypto', 'spot', '{}', 1),
+            (13, 'binance', 'swap', 'BNBUSDT', 'USDT', 'crypto', 'swap', '{}', 1),
+            (13, 'gate', 'swap', 'BNB_USDT', 'USDT', 'crypto', 'swap', '{}', 0),
+            (7873, 'bybit', 'spot', 'OTHER', '', 'tokenized_equity', 'spot', '{}', 1);
+    """)
+    monkeypatch.setattr(universe, "get_db_connection", lambda: db)
+    monkeypatch.setattr(assets, "get_db_connection", lambda: db)
+    monkeypatch.setattr(research._universes, "_get_visible_universe",
+                        lambda *_: {"universe_type": "watchlist"})
+
+    def page(cursor):
+        response = client.get("/api/agent/v1/research/universes/1/members", headers=_headers(),
+                              query_string={"cursor": cursor, "limit": 1})
+        assert response.status_code == 200
+        return response.get_json()["data"]
+
+    first, second = page(0), page(1)
+    assert first["total"] == second["total"] == 2
+    assert first["next_cursor"] == 1 and second["next_cursor"] is None
+    assert first["items"][0]["asset_id"] == 12
+    assert first["items"][0]["products"] == []
+    member = second["items"][0]
+    assert member["asset_id"] == 13
+    assert [member[k] for k in ("exchange_id", "market_type", "instrument_id", "settle_currency")] == [""] * 4
+    assert [(p["exchange_id"], p["market_type"], p["instrument_id"], p["settle_currency"])
+            for p in member["products"]] == [("binance", "spot", "BNBUSDT", ""), ("binance", "swap", "BNBUSDT", "USDT")]
+    db.close()
+
+
 def test_rate_limit_headers_are_returned(client):
     response = client.get("/api/agent/v1/whoami", headers=_headers())
     assert response.status_code == 200

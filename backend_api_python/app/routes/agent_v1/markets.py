@@ -5,6 +5,7 @@ import math
 import re
 
 from app.config.data_sources import CryptoPublicConfig
+from app.market.klines_batch import build_batch, validate_request as validate_kline_batch
 from app.services.kline import KlineService
 from app.services.market.assets import search_market_assets
 from app.services.market.product_catalog import get_catalog_product
@@ -77,9 +78,10 @@ def market_symbols(market: str):
     return envelope([asset for asset in assets if instrument_allowed(asset["symbol"])])
 
 
-def _market_data_product(market: str, symbol: str) -> tuple[dict, dict]:
+def _market_data_product(market: str, symbol: str, args=None) -> tuple[dict, dict]:
     """Agent 行情入口共用的产品解析。只读目录，完成身份确认后才请求行情。"""
-    args = request.args
+    if args is None:
+        args = request.args
     if not any(key in args for key in ("exchange_id", "market_type", "asset_id", "instrument_id")):
         return {}, {}
 
@@ -95,7 +97,7 @@ def _market_data_product(market: str, symbol: str) -> tuple[dict, dict]:
 
     asset_id = 0
     if "asset_id" in args:
-        value = args["asset_id"].strip()
+        value = str(args["asset_id"]).strip()
         if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) < 2**63:
             raise ValueError("asset_id must be a positive integer")
         asset_id = int(value)
@@ -134,6 +136,17 @@ def _market_data_product(market: str, symbol: str) -> tuple[dict, dict]:
     return {"symbol": canonical, "instrument_id": row["instrument_id"], "exact_product": True, **product}, identity
 
 
+def _kline_product(market, symbol, timeframe, args=None):
+    product, identity = _market_data_product(market, symbol, args)
+    if product:
+        # 显式产品查询拒绝不支持的周期，避免底层静默回退为日线。
+        supported = {key.lower(): key for key in CryptoPublicConfig.TIMEFRAME_MAP}
+        timeframe = supported.get(timeframe.lower())
+        if timeframe is None:
+            raise ValueError("Unsupported crypto timeframe")
+    return timeframe, product, identity
+
+
 @agent_v1_bp.route("/klines", methods=["GET"])
 @agent_required(SCOPE_R)
 def klines():
@@ -170,15 +183,9 @@ def klines():
 
     try:
         try:
-            product, identity = _market_data_product(market, symbol)
+            timeframe, product, identity = _kline_product(market, symbol, timeframe)
         except ValueError as exc:
             return error(400, str(exc))
-        if product:
-            # 显式产品分支不把不识别的周期静默当成日线。
-            supported_timeframes = {key.lower(): key for key in CryptoPublicConfig.TIMEFRAME_MAP}
-            timeframe = supported_timeframes.get(timeframe.lower())
-            if timeframe is None:
-                return error(400, "Unsupported crypto timeframe")
         rows = _kline_service.get_kline(
             market=market,
             timeframe=timeframe,
@@ -199,6 +206,22 @@ def klines():
         **identity,
         **({"source": "exchange_ohlcv"} if identity and rows else {}),
     })
+
+
+@agent_v1_bp.route("/klines/batch", methods=["POST"])
+@agent_required(SCOPE_R)
+def klines_batch():
+    # POST 只用于承载多个现有 K 线查询，继续沿用 Agent 的只读权限和审计。
+    if request.content_length and request.content_length > 32768:
+        return error(413, "request_too_large", http=413)
+    try:
+        items, bar_format = validate_kline_batch(request.get_json(silent=True))
+    except ValueError as exc:
+        return error(400, str(exc))
+    return envelope(build_batch(
+        items, bar_format, allow_market=market_allowed, allow_instrument=instrument_allowed,
+        resolve=_kline_product, fetch=_kline_service.get_kline,
+    ))
 
 
 @agent_v1_bp.route("/price", methods=["GET"])

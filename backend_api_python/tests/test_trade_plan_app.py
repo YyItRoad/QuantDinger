@@ -105,6 +105,59 @@ def test_full_app_login_web_agent_roundtrip_and_viewer(full_app):
     assert client.get('/api/agent/v1/trade-plans', headers=agent).get_json()['data']['total'] == 0
 
 
+def test_complete_without_trade_enforces_state_permission_and_revision(full_app):
+    client, admin, password, agent_raw = full_app
+    user = login(client, 'plan-test', password)
+    response = client.post('/api/trade-plans', headers=user, json={'request_id': 'draft', 'snapshot': card()})
+    assert response.status_code == 200, response.get_json()
+    created = response.get_json()['data']
+    web_url = '/api/trade-plans/' + created['id']
+    state_url = '/api/agent/v1/trade-plans/' + created['id'] + '/state'
+
+    def agent_state(key, revision, lifecycle, reason='research window ended'):
+        return client.post(
+            state_url,
+            headers={'Authorization': 'Bearer ' + agent_raw, 'Idempotency-Key': key},
+            json={'request_id': key, 'expected_revision': revision, 'lifecycle': lifecycle, 'reason': reason},
+        )
+
+    rejected = agent_state('complete-draft', created['row_revision'], 'completed')
+    assert rejected.status_code == 422 and rejected.get_json()['message'] == 'invalid_state_transition'
+    response = client.post(web_url + '/state', headers=user, json={
+        'request_id': 'observe', 'expected_revision': created['row_revision'],
+        'lifecycle': 'observing', 'reason': 'decision card ready',
+    })
+    assert response.status_code == 200, response.get_json()
+    revision = response.get_json()['data']['row_revision']
+    with admin.cursor() as cur:
+        cur.execute("UPDATE qd_agent_tokens SET scopes='R'")
+    assert agent_state('read-only', revision, 'completed').status_code == 403
+    with admin.cursor() as cur:
+        cur.execute("UPDATE qd_agent_tokens SET scopes='R,W',instruments='ETH/USDT'")
+    assert agent_state('out-of-scope', revision, 'completed').status_code == 404
+    with admin.cursor() as cur:
+        cur.execute("UPDATE qd_agent_tokens SET instruments='*'")
+    rejected = agent_state('stale-revision', created['row_revision'], 'completed')
+    assert rejected.status_code == 409 and rejected.get_json()['message'] == 'revision_conflict'
+
+    response = agent_state('complete', revision, 'completed')
+    assert response.status_code == 200, response.get_json()
+    result = response.get_json()['data']
+    assert result['version_id'] == created['version_id'] and result['row_revision'] == revision + 1
+    assert agent_state('complete', revision, 'completed').get_json() == response.get_json()
+    rejected = agent_state('complete', revision, 'completed', reason='changed content')
+    assert rejected.status_code == 409 and rejected.get_json()['message'] == 'idempotency_mismatch'
+    rejected = agent_state('reopen', result['row_revision'], 'observing')
+    assert rejected.status_code == 422 and rejected.get_json()['message'] == 'invalid_state_transition'
+
+    detail = client.get(web_url, headers=user).get_json()['data']
+    assert (detail['effective_lifecycle'], detail['trade_status'], detail['attempts']) == ('completed', 'not_linked', [])
+    assert [e['payload']['to'] for e in detail['events'] if e['event_type'] == 'state_changed'] == ['observing', 'completed']
+    with admin.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM qd_agent_audit WHERE route=%s AND scope_class='W' AND status_code=200", (state_url,))
+        assert cur.fetchone()[0] >= 1
+
+
 def test_existing_account_deletion_and_disabled_module(full_app, monkeypatch):
     client, admin, password, agent_raw = full_app
     user = login(client, 'plan-test', password)

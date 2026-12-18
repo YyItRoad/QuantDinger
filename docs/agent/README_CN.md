@@ -10,6 +10,7 @@
 4. [Agent OpenAPI](agent-openapi.json)：查看 `/api/agent/v1` 的机器可读契约。
 5. [API 约定](../architecture/API_CONVENTIONS.md)（英文）：理解响应、认证和接口分层。
 6. [MCP 整仓接管](MCP_POSITION_MANAGEMENT_CN.md)：W 权限接管及自动启动管理。
+7. [行情事实摘要 MCP 接口设计](行情事实摘要MCP接口设计.md)：M01 批量查询、指标及质量口径。
 
 ## 权限模型
 
@@ -35,3 +36,5 @@
 [持仓管理交易历史 MCP 使用与数据口径](持仓管理交易历史_MCP.md)
 
 计划模块使用 R/W 保存研究、关联已有交易与复盘，不执行交易。详见[计划管理](../trading/计划/MCP接入.md)与[使用说明](../trading/计划/使用说明.md)。
+
+[M07 MCP 快捷平仓接口设计](MCP快捷平仓接口设计.md)

@@ -39,6 +39,37 @@ def test_agent_market_data_contract_describes_optional_crypto_product():
         assert "instrument_id" in operation["responses"]["200"]["description"]
 
 
+def test_universe_member_catalog_metadata_is_optional_in_openapi():
+    spec = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
+    operation = spec["paths"]["/api/agent/v1/research/universes/{universe_id}/members"]["get"]
+    schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert schema["properties"]["data"]["properties"]["items"]["items"]["$ref"].endswith("/UniverseMember")
+    member = spec["components"]["schemas"]["UniverseMember"]
+    assert member["properties"]["asset_id"]["type"] == "integer"
+    assert member["properties"]["products"]["items"]["$ref"].endswith("/MarketDataProduct")
+    assert not {"asset_id", "products"}.intersection(member.get("required", []))
+
+
+def test_trade_plan_state_contract_describes_research_only_terminal_states():
+    from app.trade_plans.contracts import OPERATIONS, human_contract
+
+    agent_path = "/api/agent/v1/trade-plans/{plan_id}/state"
+    human_path = "/api/trade-plans/{plan_id}/state"
+    agent = json.loads((BACKEND_ROOT / "docs/agent/agent-openapi.json").read_text(encoding="utf-8"))
+    human = yaml.safe_load((BACKEND_ROOT / "docs/api/openapi.yaml").read_text(encoding="utf-8"))
+    documented_agent = agent["paths"][agent_path]["post"]
+    assert documented_agent == OPERATIONS[agent_path]["post"]
+    assert documented_agent["x-required-scope"] == "W"
+    documented_human = human["paths"][human_path]["post"]
+    generated_human = human_contract("set_trade_plan_state")
+    for field in ("description", "requestBody"):
+        assert documented_human[field] == generated_human[field]
+    assert "regardless of trade status" in documented_agent["description"]
+    assert "Trade records and reviews remain writable" in documented_agent["description"]
+    for operation in (documented_agent, documented_human):
+        assert operation["responses"]["422"]["description"] == "Invalid lifecycle transition or incomplete decision card"
+
+
 def _local_markdown_targets(document: Path) -> set[Path]:
     text = document.read_text(encoding="utf-8")
     targets: set[Path] = set()

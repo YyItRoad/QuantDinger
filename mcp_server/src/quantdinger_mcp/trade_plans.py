@@ -54,7 +54,7 @@ def register_trade_plan_tools(server):
 
     @server._tool
     def set_trade_plan_state(plan_id: str, lifecycle: str, reason: str, expected_revision: int, idempotency_key: str) -> Any:
-        """Save research records only. No order, strategy start, takeover, or stop changes."""
+        """Change research state only. Completing or cancelling is independent of trade status and leaves trade records and reviews writable."""
         payload = {"lifecycle": lifecycle, "reason": reason, "expected_revision": expected_revision}
         payload["request_id"] = idempotency_key
         return server._post(f"/api/agent/v1/trade-plans/{plan_id}/state", json=payload, headers=server._idempotency_headers(idempotency_key))

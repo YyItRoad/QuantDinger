@@ -35,6 +35,7 @@ TRADE_TOOLS = frozenset(
     {
         "stop_strategy",
         "place_quick_order",
+        "close_position",
         "emergency_stop_trading",
         "cancel_open_paper_orders",
     }
@@ -231,9 +232,12 @@ def authorize_tool_call(
     parsed = urlsplit(audience)
     metadata_path = "/.well-known/oauth-protected-resource" + parsed.path.rstrip("/")
     metadata_url = urlunsplit((parsed.scheme, parsed.netloc, metadata_path, "", ""))
+    # 追加授权时声明入口的基础读权限和该工具所需的权限，供客户端构造授权请求。
+    scope = " ".join(sorted({READ_SCOPE, required_scope}))
     challenge = (
         f'Bearer resource_metadata="{metadata_url}", '
         f'error="insufficient_scope", '
+        f'scope="{scope}", '
         f'error_description="Required scope: {required_scope}"'
     )
     body = {

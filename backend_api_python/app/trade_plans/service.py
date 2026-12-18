@@ -283,19 +283,17 @@ class PlanService:
                 row = self.require_plan(cur, user_id, row['id'])
                 self.add_event(cur, user_id, row, 'revised', {'reason': reason}, source, actor)
             elif action == 'state':
+                # Web 和 Agent 在 HTTP 后端只变更研究状态。完成或取消依据研究判断，
+                # 持仓、执行尝试、归属及复盘仍由各自入口管理，状态变更不触发交易指令。
                 target = body.get('lifecycle')
                 state = self.effective_state(row)
                 allowed = {'draft': {'observing', 'cancelled'}, 'observing': {'draft', 'cancelled', 'completed'}}
                 if not isinstance(target, str) or target not in allowed.get(state, set()):
                     raise PlanError('invalid_state_transition', 422)
-                if target == 'completed':
-                    allowed_ids = {v['id'] for v in self.repo.versions(cur, user_id, row['id']) if self.visible(v['snapshot'])}
-                    attempts = self.records.detail(cur, user_id, row, allowed_ids)
-                    if any(a['summary']['trade_status'] in ('holding', 'partially_closed', 'unknown') for a in attempts):
-                        raise PlanError('record_attempts_unresolved', 422)
                 reason = text(body.get('reason'), 500, True, 'reason')
                 if target == 'observing' and check(row['snapshot'])['card_status'] != 'complete':
                     raise PlanError('card_incomplete', 422, check(row['snapshot'])['missing_fields'])
+                # 状态、审计和请求结果同事务提交。响应丢失时按原请求键回放，避免重复记事件。
                 self.repo.update(cur, user_id, row['id'], target)
                 self.add_event(cur, user_id, row, 'state_changed', {'from': state, 'to': target, 'reason': reason}, source, actor)
             elif action == 'decision':

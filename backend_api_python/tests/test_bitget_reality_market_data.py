@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.data_providers import bitget_reality_market
@@ -34,6 +36,8 @@ def test_bitget_reality_public_candles_use_native_symbol_and_v3(monkeypatch):
         calls.append((url, kwargs))
         return _Response()
 
+    # 固定请求执行时间，确保固定样本始终位于公开实时 K 线端点的保留期。
+    monkeypatch.setattr(bitget_reality_market, "time", SimpleNamespace(time=lambda: 1789000200))
     monkeypatch.setattr(bitget_reality_market.requests, "get", get)
     rows = bitget_reality_market.get_bitget_reality_klines(
         "RAAPL/USDT", "1m", 20, before_time=1789000100, after_time=1788999900,

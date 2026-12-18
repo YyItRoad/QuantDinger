@@ -12,7 +12,7 @@ import sys
 from typing import Any
 
 import httpx
-from pydantic import StrictInt
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
@@ -42,12 +42,15 @@ MCP_TOOL_NAMES = (
     "list_markets",
     "search_symbols",
     "get_klines",
+    "get_klines_batch",
+    "get_market_summary",
     "get_price",
     "list_strategies",
     "get_strategy",
     "runtime_overview",
     "stop_strategy",
     "place_quick_order",
+    "close_position",
     "emergency_stop_trading",
     "list_jobs",
     "get_job",
@@ -272,7 +275,7 @@ mcp = FastMCP(
     instructions=(
         "Tools for the QuantDinger self-hosted quant platform. "
         "All tools are tenant-scoped via the configured agent token. "
-        "Live order placement is available only through place_quick_order with "
+        "Live orders use place_quick_order or close_position with "
         "T scope, confirm_order=true, and confirm_live_trading=true when the "
         "token is not paper-only. Server-side live trading flags still apply. "
         "Runtime overview is available, and stop_strategy can stop a tenant-owned "
@@ -373,6 +376,58 @@ def get_klines(
         params["before_time"] = int(before_time)
     params.update(_market_data_product(exchange_id, market_type, asset_id, instrument_id))
     return _get("/api/agent/v1/klines", params=params)
+
+
+class KlineBatchQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    market: str
+    symbol: str
+    timeframe: str = "1D"
+    limit: StrictInt = 300
+    before_time: StrictInt | None = None
+    exchange_id: str | None = None
+    market_type: str | None = None
+    asset_id: StrictInt | None = None
+    instrument_id: str | None = None
+
+
+@_tool
+def get_klines_batch(items: list[KlineBatchQuery], bar_format: str = "objects") -> Any:
+    """Read standard OHLCV for up to 20 symbol/timeframe queries in one request (10,000 bars total)."""
+    return _post("/api/agent/v1/klines/batch", json={
+        "items": [item.model_dump(exclude_none=True, exclude_unset=True) for item in items],
+        "bar_format": bar_format,
+    })
+
+
+class MarketSummaryProduct(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    timeframes: list[str]
+    market: str | None = None
+    exchange_id: str | None = None
+    market_type: str | None = None
+    asset_id: StrictInt | None = None
+    instrument_id: str | None = None
+
+
+@_tool
+def get_market_summary(
+    items: list[MarketSummaryProduct],
+    as_of: str | None = None,
+    recent_bars_limit: StrictInt = 5,
+    bar_format: str = "objects",
+) -> Any:
+    """Read 1W, 1D, 4H or 1H closed-bar summaries at one cutoff. Product selectors follow get_klines."""
+    payload = {
+        "items": [item.model_dump(exclude_none=True) for item in items],
+        "recent_bars_limit": recent_bars_limit, "bar_format": bar_format,
+    }
+    if as_of is not None:
+        payload["as_of"] = as_of
+    return _post("/api/agent/v1/market-summary", json=payload)
 
 
 @_tool
@@ -510,6 +565,57 @@ def place_quick_order(
         payload["trailing_activation_pct"] = float(trailing_activation_pct)
     headers = _idempotency_headers(idempotency_key)
     return _post("/api/agent/v1/quick-trade/orders", json=payload, headers=headers)
+
+
+@_tool
+def close_position(
+    credential_id: int,
+    symbol: str,
+    market_type: str,
+    position_side: str | None = None,
+    size: float | None = None,
+    close_scope: str | None = None,
+    order_type: str = "market",
+    price: float | None = None,
+    asset_id: int | None = None,
+    idempotency_key: str = "",
+    confirm_order: StrictBool = False,
+    confirm_live_trading: StrictBool = False,
+) -> Any:
+    """Close a live Quick Trade position (T scope). Supply base size or an explicit close scope."""
+    if not confirm_order or not confirm_live_trading:
+        return {
+            "error": True,
+            "status": 400,
+            "body": {"message": "After explicit user approval, set confirm_order=true and confirm_live_trading=true."},
+        }
+
+    payload = {
+        "credential_id": credential_id, "symbol": symbol, "market_type": market_type,
+        "order_type": order_type, "confirm_order": True, "confirm_live_trading": True,
+    }
+    payload.update({
+        key: value
+        for key, value in {
+            "position_side": position_side, "size": size, "close_scope": close_scope,
+            "price": price, "asset_id": asset_id,
+        }.items()
+        if value is not None
+    })
+    result = _post("/api/agent/v1/quick-trade/close-position", json=payload,
+                   headers=_idempotency_headers(idempotency_key))
+    # 交易请求超时后可能已经受理，保留原幂等键和订单查询路径。
+    if isinstance(result, dict) and result.get("status") in (502, 503, 504):
+        return {
+            "error": True,
+            "status": result["status"],
+            "body": {
+                "message": "Close outcome could not be confirmed. Check Agent Quick Trade history before proceeding.",
+                "retriable": False,
+                "idempotency_key": idempotency_key,
+            },
+        }
+    return result
 
 
 @_tool

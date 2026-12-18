@@ -31,7 +31,7 @@ def fresh_module(monkeypatch):
 
 
 def test_mcp_tool_registry_complete(fresh_module):
-    assert len(fresh_module.MCP_TOOL_NAMES) == 82
+    assert len(fresh_module.MCP_TOOL_NAMES) == 85
     # Every exported name should correspond to a registered @mcp.tool function.
     for name in fresh_module.MCP_TOOL_NAMES:
         assert hasattr(fresh_module, name), f"missing tool function: {name}"
@@ -58,6 +58,41 @@ def test_get_klines_forwards_optional_product_with_pagination(fresh_module, monk
     result = asyncio.run(fresh_module.mcp.call_tool("get_klines", args))
     gateway.assert_called_once_with("/api/agent/v1/klines", params=args)
     assert json.loads(result[0].text) == {"count": 0, "klines": []}
+
+
+def test_klines_batch_is_read_only_and_forwards_mixed_queries(fresh_module, monkeypatch):
+    gateway = Mock(return_value={"items": [], "coverage": {"requested": 3}})
+    monkeypatch.setattr(fresh_module, "_post", gateway)
+    args = {"items": [
+        {"market": "Crypto", "symbol": "BTC/USDT", "timeframe": "4H"},
+        {"market": "Crypto", "symbol": "ETH/USDT", "timeframe": "4H"},
+        {"market": "Crypto", "symbol": "BTC/USDT", "timeframe": "1D",
+         "before_time": 1796817600, "exchange_id": "binance", "market_type": "swap"},
+    ], "bar_format": "compact"}
+    tool = next(tool for tool in asyncio.run(fresh_module.mcp.list_tools()) if tool.name == "get_klines_batch")
+    assert tool.annotations.readOnlyHint
+    result = asyncio.run(fresh_module.mcp.call_tool(tool.name, args))
+    gateway.assert_called_once_with("/api/agent/v1/klines/batch", json=args)
+    assert json.loads(result[0].text) == gateway.return_value
+
+
+def test_market_summary_transports_read_batch(fresh_module, monkeypatch):
+    gateway = Mock(return_value={"items": []})
+    monkeypatch.setattr(fresh_module, "_post", gateway)
+    args = {
+        "items": [{"symbol": "BTC/USDT", "exchange_id": "binance", "market_type": "swap",
+                   "timeframes": ["1W", "4H"], "asset_id": 1},
+                  {"symbol": "ETH/USDT", "timeframes": ["1D"]}],
+        "as_of": "2026-12-09T12:05:00Z",
+        "recent_bars_limit": 20,
+        "bar_format": "compact",
+    }
+    tool = next(tool for tool in asyncio.run(fresh_module.mcp.list_tools()) if tool.name == "get_market_summary")
+    assert tool.annotations.readOnlyHint
+    assert tool.inputSchema["required"] == ["items"]
+    result = asyncio.run(fresh_module.mcp.call_tool(tool.name, args))
+    gateway.assert_called_once_with("/api/agent/v1/market-summary", json=args)
+    assert json.loads(result[0].text) == gateway.return_value
 
 
 def test_get_price_advertises_and_forwards_exact_product(fresh_module, monkeypatch):
@@ -322,6 +357,69 @@ def test_place_quick_order_requires_confirmation(fresh_module):
     out = fresh_module.place_quick_order("Crypto", "BTC/USDT", "buy", 0.001)
     assert out.get("error") is True
     assert out.get("status") == 400
+
+
+def test_close_position_requires_scope_and_confirmation(monkeypatch, fresh_module):
+    from mcp.server.auth.provider import AccessToken
+    from quantdinger_mcp import oauth_auth
+
+    monkeypatch.setenv("QUANTDINGER_MCP_AUTH_MODE", "hybrid")
+    token = AccessToken(token="test", client_id="fixture", scopes=[oauth_auth.READ_SCOPE])
+    monkeypatch.setattr(oauth_auth, "get_access_token", lambda: token)
+    gateway = Mock(return_value={"status": "submitted"})
+    monkeypatch.setattr(fresh_module, "_post", gateway)
+    args = dict(credential_id=2, symbol="ZEC/USDT", market_type="swap", position_side="short",
+                size=0.013, idempotency_key="fixture-close")
+
+    denied = asyncio.run(fresh_module.mcp.call_tool("close_position", args))
+    assert denied.structuredContent["status"] == 403
+    assert 'scope="quantdinger.read quantdinger.trade"' in denied.meta["mcp/www_authenticate"][0]
+    token.scopes.append(oauth_auth.TRADE_SCOPE)
+    unconfirmed = asyncio.run(fresh_module.mcp.call_tool("close_position", args))
+    assert unconfirmed.structuredContent["status"] == 400
+    with pytest.raises(Exception, match="valid boolean"):
+        asyncio.run(fresh_module.mcp.call_tool("close_position", {
+            **args, "confirm_order": "yes", "confirm_live_trading": True,
+        }))
+    gateway.assert_not_called()
+
+    fresh_module.close_position(**args, confirm_order=True, confirm_live_trading=True)
+    gateway.assert_called_once_with("/api/agent/v1/quick-trade/close-position", json={
+        "credential_id": 2, "symbol": "ZEC/USDT", "market_type": "swap",
+        "position_side": "short", "size": 0.013, "order_type": "market",
+        "confirm_order": True, "confirm_live_trading": True,
+    }, headers={"Idempotency-Key": "fixture-close"})
+
+
+def test_quick_order_oauth_step_up_reaches_confirmation_without_gateway(monkeypatch, fresh_module):
+    from mcp.server.auth.provider import AccessToken
+    from mcp.types import CallToolResult
+    from quantdinger_mcp import oauth_auth
+
+    monkeypatch.setenv("QUANTDINGER_MCP_AUTH_MODE", "hybrid")
+    monkeypatch.setenv("QUANTDINGER_MCP_OAUTH_AUDIENCE", "https://trade.example.com/mcp")
+    token = AccessToken(token="test", client_id="fixture", scopes=[oauth_auth.READ_SCOPE])
+    monkeypatch.setattr(oauth_auth, "get_access_token", lambda: token)
+    gateway = Mock(side_effect=AssertionError("Gateway called before order confirmation"))
+    monkeypatch.setattr(fresh_module, "_request", gateway)
+    args = dict(market="Crypto", symbol="ZEC/USDT", market_type="swap", side="sell",
+                qty=0.013, confirm_order=False)
+
+    denied = asyncio.run(fresh_module.mcp.call_tool("place_quick_order", args))
+    assert isinstance(denied, CallToolResult)
+    assert denied.isError and denied.structuredContent["status"] == 403
+    challenge, = denied.meta["mcp/www_authenticate"]
+    assert 'error="insufficient_scope"' in challenge
+    assert 'resource_metadata="https://trade.example.com/.well-known/oauth-protected-resource/mcp"' in challenge
+    assert 'scope="quantdinger.read quantdinger.trade"' in challenge
+
+    token.scopes.append(oauth_auth.TRADE_SCOPE)
+    unconfirmed = asyncio.run(fresh_module.mcp.call_tool("place_quick_order", args))
+    assert isinstance(unconfirmed, CallToolResult)
+    assert unconfirmed.isError and unconfirmed.structuredContent["status"] == 400
+    assert "confirm_order=true" in unconfirmed.structuredContent["body"]["message"]
+    assert not unconfirmed.meta
+    gateway.assert_not_called()
 
 
 def test_position_management_confirmation_and_write_oauth_scope(monkeypatch, fresh_module):

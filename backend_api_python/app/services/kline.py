@@ -34,6 +34,7 @@ class KlineService:
         instrument_id: Optional[str] = None,
         *,
         exact_product: bool = False,
+        closed_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         获取K线数据
@@ -51,6 +52,8 @@ class KlineService:
             K线数据列表
         """
         normalized_market = DataSourceFactory.normalize_market(market or "")
+        # 把收盘限制交给已有行情适配器，让历史窗口按交易所周期边界校验。
+        candle_options = {"closed_only": True} if closed_only else {}
         if normalized_market == "Futures":
             from app.services.market.dated_futures import dated_future_feed, is_dated_future
             if is_dated_future(symbol):
@@ -65,6 +68,8 @@ class KlineService:
             native_key = (instrument_id or "").strip()
             if exact_product:
                 native_key = f"exact:{native_key}"
+            if closed_only:
+                native_key = f"closed:{native_key}"
             cache_key = f"kline:{normalized_market}:{ex_key}:{mt_key}:{native_key}:{symbol}:{timeframe}:{limit}"
             latest_key = (
                 f"kline:latest:{normalized_market}:{ex_key}:{mt_key}:{native_key}:"
@@ -100,6 +105,7 @@ class KlineService:
                     timeframe=timeframe,
                     limit=limit,
                     before_time=before_time,
+                    **candle_options,
                 )
         if not exact_product and normalized_market == "Crypto" and effective_ex_key == "bitget" and mt_key in {"", "spot"}:
             try:
@@ -147,6 +153,7 @@ class KlineService:
                 before_time=before_time,
                 exchange_id=exchange_id,
                 market_type=market_type,
+                **candle_options,
                 **({"instrument_id": instrument_id} if exact_product else {}),
             )
         
