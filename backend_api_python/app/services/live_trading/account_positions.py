@@ -22,6 +22,17 @@ class AccountLegSnapshot:
     entry_price: float = 0.0
     mark_price: float = 0.0
     inst_id: str = ""
+    leverage: Optional[float] = None
+
+
+def try_account_position_lock(cur, user_id: int, credential_id: int, market_type: str) -> bool:
+    """网页和定时同步在采集前取锁，原写入方继续在落库前取同一事务锁。"""
+    cur.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
+        (f"account-position-sync:{user_id}:{credential_id}:{market_type}",),
+    )
+    row = cur.fetchone()
+    return bool(row and (row.get("acquired") if isinstance(row, dict) else row[0]))
 
 
 def sync_account_positions(
@@ -47,17 +58,7 @@ def sync_account_positions(
     active_keys: List[tuple] = []
     with get_db_connection() as db:
         cur = db.cursor()
-        cur.execute(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
-            (f"account-position-sync:{uid}:{cred}:{mt}",),
-        )
-        lock_row = cur.fetchone() or {}
-        acquired = bool(
-            lock_row.get("acquired")
-            if isinstance(lock_row, dict)
-            else lock_row[0]
-        )
-        if not acquired:
+        if not try_account_position_lock(cur, uid, cred, mt):
             cur.close()
             return False
         for leg in legs or []:
@@ -80,8 +81,9 @@ def sync_account_positions(
                 """
                 INSERT INTO qd_account_positions
                 (user_id, credential_id, exchange_id, market_type, inst_id, symbol, side,
-                 size, entry_price, mark_price, synced_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                 size, entry_price, mark_price, synced_at, raw_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(),
+                        jsonb_strip_nulls(jsonb_build_object('leverage', %s::numeric)))
                 ON CONFLICT (credential_id, market_type, inst_id, side) DO UPDATE SET
                     user_id = excluded.user_id,
                     exchange_id = excluded.exchange_id,
@@ -89,6 +91,7 @@ def sync_account_positions(
                     size = excluded.size,
                     entry_price = excluded.entry_price,
                     mark_price = excluded.mark_price,
+                    raw_json = COALESCE(qd_account_positions.raw_json, '{}'::jsonb) || excluded.raw_json,
                     synced_at = NOW()
                 """,
                 (
@@ -102,6 +105,7 @@ def sync_account_positions(
                     sz,
                     float(leg.entry_price or 0.0),
                     float(leg.mark_price or 0.0),
+                    leg.leverage,
                 ),
             )
 
@@ -182,7 +186,7 @@ def list_account_positions(
         params.append(mt)
     sql = f"""
         SELECT id, credential_id, exchange_id, market_type, inst_id, symbol, side,
-               size, entry_price, mark_price, synced_at
+               size, entry_price, mark_price, synced_at, raw_json->>'leverage' AS leverage
         FROM qd_account_positions
         WHERE {' AND '.join(clauses)}
         ORDER BY symbol, side
