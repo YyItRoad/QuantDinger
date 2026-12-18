@@ -146,9 +146,9 @@ def read_user_position_inventory(*, user_id: int) -> list[Dict[str, Any]]:
 
 
 def read_account_position_inventory(
-    *, user_id: int, credential_id: int, market_type: str = "swap",
+    *, user_id: int, credential_id: int, market_type: str = "swap", sync: bool = False,
 ) -> Dict[str, Any]:
-    """Read current positions and their existing management registrations."""
+    """仅定时观察显式开启同步。CLI 和执行前复核仍直接读取交易所，不写快照。"""
     if user_id <= 0 or credential_id <= 0 or market_type not in {"swap", "spot", "all"}:
         raise ValueError("Invalid position inventory scope")
 
@@ -164,14 +164,24 @@ def read_account_position_inventory(
         "positions": [],
     }
     try:
-        if market_type == "all":
+        if sync:
+            from app.services.live_trading.position_snapshot_store import sync_position_snapshot
+
+            # 保存完整市场后再按数据库结果关联管理归属，不能先按纪律品种过滤掉其他持仓。
+            snapshot = sync_position_snapshot(user_id=user_id, credential_id=credential_id,
+                                              market_type=None if market_type == "all" else market_type)
+        elif market_type == "all":
             snapshot = fetch_managed_positions_snapshot(user_id=user_id, credential_id=credential_id)
         else:
             snapshot = fetch_target_position_snapshot(
                 user_id=user_id, credential_id=credential_id, market_type=market_type,
                 request_timeout_sec=6.0,
             )
-    except Exception:
+    except Exception as exc:
+        # 同步失败不查旧快照兜底，防止旧仓位触发本轮管理或退出。
+        if sync:
+            logger.warning("position_snapshot failed user=%s credential=%s error=%s",
+                           user_id, credential_id, type(exc).__name__)
         result["issues"].append("position_snapshot_unavailable")
         return result
 

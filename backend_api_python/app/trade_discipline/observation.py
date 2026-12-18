@@ -124,10 +124,12 @@ def _observe_position(inventory, position, evidence, observed_at, lookback_hours
     return dict(report, outcome="proposed_adoption", pending_entry_orders_checked=False)
 
 
-def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None, symbols=(), manual_only=False):
+def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None, symbols=(), manual_only=False, sync=False):
     """Observe current positions and report proposed outcomes without executing them."""
-    # 复用持仓页使用的快照服务，随快照读取管理归属。此函数只生成判定结果。
-    inventory = read_account_position_inventory(user_id=user_id, credential_id=credential_id, market_type="swap")
+    # 仅 Scheduler 每轮刷新该账户的合约仓位。独立观察仍可只读运行。
+    inventory = read_account_position_inventory(
+        user_id=user_id, credential_id=credential_id, market_type="swap", sync=sync,
+    )
     report = {
         "user_id": user_id, "credential_id": credential_id, "observed_at": observed_at.isoformat(),
         "inventory_status": inventory["status"], "snapshot_fetched_at": inventory["fetched_at"],
@@ -238,7 +240,7 @@ class HourlyDisciplineObserver:
 
     def _observe(self, now, account):
         # 顺序是读取和判定、记录首轮通过或发送通知，再按开关执行后续动作。
-        report = observe_account(observed_at=now, **account)
+        report = observe_account(observed_at=now, sync=True, **account)
         if report.get("inventory_status") not in {"ok", None}:
             from app.trade_discipline.notifications import notify_account_failure
 

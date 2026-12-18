@@ -174,6 +174,8 @@ def test_discipline_loop_on_one_simulated_account(
     _, db, _, _ = full_app
     with db.cursor() as cur:
         cur.execute("INSERT INTO qd_users(id,username,password_hash) VALUES (7,'source-e2e','fixture')")
+        cur.execute("""INSERT INTO qd_exchange_credentials(id,user_id,exchange_id,encrypted_config)
+                       VALUES (9,7,'binance','fixture')""")
         for order_id in (201, 202):
             cur.execute("""INSERT INTO qd_quick_trades
                 (user_id,credential_id,exchange_id,market_type,symbol,exchange_order_id,client_order_id)
@@ -214,6 +216,11 @@ def test_discipline_loop_on_one_simulated_account(
     }))
     observer = observation.hourly_observer_from_env(at("10:30"))
     first = tick(observer, "11:00")
+    # 真实 Scheduler 路径已保存快照，网页后续查询应能看到这两个合约。
+    from app.services.live_trading.position_snapshot_store import read_position_snapshot
+
+    saved = read_position_snapshot(user_id=7, credential_id=9)
+    assert {row["inst_id"] for row in saved["swap_positions"]} == {"BTCUSDT", exit_symbol}
     assert first["BTCUSDT"]["outcome"] == "waiting_for_next_poll"
     assert first["BTCUSDT"]["size"] == 0.4 and first["BTCUSDT"]["management_status"] == "unregistered"
     assert [x["order_id"] for x in first["BTCUSDT"]["plan_checks"]] == ["401"]
