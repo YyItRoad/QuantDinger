@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.services.live_trading import position_snapshot_store as store
+from app.position_management import snapshot as store
 from tests.test_trade_plan_app import full_app, login
 
 

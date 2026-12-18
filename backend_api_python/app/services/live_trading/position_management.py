@@ -165,7 +165,7 @@ def read_account_position_inventory(
     }
     try:
         if sync:
-            from app.services.live_trading.position_snapshot_store import sync_position_snapshot
+            from app.position_management.snapshot import sync_position_snapshot
 
             # 保存完整市场后再按数据库结果关联管理归属，不能先按纪律品种过滤掉其他持仓。
             snapshot = sync_position_snapshot(user_id=user_id, credential_id=credential_id,

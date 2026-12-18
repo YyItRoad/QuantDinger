@@ -142,7 +142,7 @@ def test_position_snapshot_separates_read_and_sync(monkeypatch, method, operatio
         return expected
 
     monkeypatch.setattr(
-        f"app.services.live_trading.position_snapshot_store.{operation}",
+        f"app.position_management.snapshot.{operation}",
         fake_snapshot,
     )
     args = {"credential_id": 7, "user_id": 99}

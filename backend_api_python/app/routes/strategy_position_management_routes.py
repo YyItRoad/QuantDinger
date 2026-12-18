@@ -72,7 +72,7 @@ def sync_managed_position_snapshot():
 
 
 def _position_snapshot(value, *, refresh):
-    from app.services.live_trading.position_snapshot_store import (
+    from app.position_management.snapshot import (
         SnapshotUnavailable, read_position_snapshot, sync_position_snapshot,
     )
 

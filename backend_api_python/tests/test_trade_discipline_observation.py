@@ -34,7 +34,7 @@ def stub_existing_reads(monkeypatch, inventory_sources):
 
     monkeypatch.setattr(position_management, "fetch_target_position_snapshot", fixed_snapshot)
     # 此组只验证观察规则。写库、回滚和读回另由隔离 PostgreSQL 测试覆盖。
-    monkeypatch.setattr("app.services.live_trading.position_snapshot_store.sync_position_snapshot", fixed_snapshot)
+    monkeypatch.setattr("app.position_management.snapshot.sync_position_snapshot", fixed_snapshot)
     submitted = at(10, 4)
     filled = at(10, 5)
     order_time = int(submitted.timestamp() * 1000)
@@ -240,7 +240,7 @@ def test_only_scheduler_leader_ticks_and_lease_loss_stops_observer(monkeypatch):
 
 def test_scheduler_sync_failure_does_not_reuse_stale_positions(monkeypatch):
     sync = Mock(side_effect=RuntimeError("store unavailable"))
-    monkeypatch.setattr("app.services.live_trading.position_snapshot_store.sync_position_snapshot", sync)
+    monkeypatch.setattr("app.position_management.snapshot.sync_position_snapshot", sync)
     evidence = Mock()
     monkeypatch.setattr(observation, "read_position_evidence", evidence)
     monkeypatch.setattr("app.trade_discipline.notifications.notify_account_failure", Mock())

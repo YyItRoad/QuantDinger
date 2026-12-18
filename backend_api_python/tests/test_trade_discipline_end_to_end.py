@@ -217,7 +217,7 @@ def test_discipline_loop_on_one_simulated_account(
     observer = observation.hourly_observer_from_env(at("10:30"))
     first = tick(observer, "11:00")
     # 真实 Scheduler 路径已保存快照，网页后续查询应能看到这两个合约。
-    from app.services.live_trading.position_snapshot_store import read_position_snapshot
+    from app.position_management.snapshot import read_position_snapshot
 
     saved = read_position_snapshot(user_id=7, credential_id=9)
     assert {row["inst_id"] for row in saved["swap_positions"]} == {"BTCUSDT", exit_symbol}
