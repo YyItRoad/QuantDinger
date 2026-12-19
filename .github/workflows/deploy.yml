@@ -59,10 +59,13 @@ jobs:
               candidate=("${base[@]}" -f "$override")
             }
             for svc in "${services[@]}"; do
+              echo "checking=$svc"
               setup "$svc"
               [[ $(docker inspect -f '{{.Config.Image}}' "quantdinger-$svc") == "${old[$svc]}" ]]
               [[ $(docker inspect -f '{{.Image}}' "quantdinger-$svc") == $(docker image inspect -f '{{.Id}}' "${old[$svc]}") ]]
-              [[ $("${base[@]}" config --images "$svc" | grep -Fx "${old[$svc]}") == "${old[$svc]}" ]]
+              echo "image_checked=$svc"
+              printf 'services:\n  %s:\n    image: %s\n' "$svc" "${old[$svc]}" > "$override.rollback"
+              "${base[@]}" -f "$override.rollback" config --quiet
               "${candidate[@]}" config --quiet
               if [[ "$svc" != frontend ]]; then
                 "${candidate[@]}" config --format json "$svc" | python3 -c '
@@ -91,7 +94,7 @@ jobs:
               set +e
               for s in "${changed[@]}"; do
                 setup "$s"
-                "${base[@]}" up -d --no-deps --no-build --pull never "$s" && healthy "$s" && echo "restored=$s"
+                "${base[@]}" -f "$override.rollback" up -d --no-deps --no-build --pull never "$s" && healthy "$s" && echo "restored=$s"
               done
               exit 1
             }
