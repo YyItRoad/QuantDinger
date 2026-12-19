@@ -61,11 +61,12 @@ def test_discipline_loop_on_one_simulated_account(
         "ADOPTION_TEMPLATES_JSON": '{"long":{"source_id":9,"source_version_id":17,"initial_capital":100}}',
     }.items():
         monkeypatch.setenv(f"TRADE_DISCIPLINE_{key}", value)
-    plan = candidate(expires=at("16:00"))
+    plan = dict(candidate(expires=at("16:00")), plan_id="00000000-0000-4000-8000-000000000001",
+                     version_id="00000000-0000-4000-8000-000000000002")
     plans = [plan]
     if exit_symbol == "BTCUSDC":
         usdc_plan = candidate(expires=at("16:00"), symbol="BTC/USDC", instrument_id="BTCUSDC", settlement_ccy="USDC")
-        plans.append(dict(usdc_plan, plan_id="usdc-plan", version_id="usdc-version"))
+        plans.append(dict(usdc_plan, plan_id="00000000-0000-4000-8000-000000000003", version_id="00000000-0000-4000-8000-000000000004"))
         # 模拟真实目录没有 USDC。公开接口返回两份合约，使用实际币安客户端选中原生合约。
         def exchange_info(client, method, path, *, params):
             assert (method, path, params) == ("GET", "/fapi/v1/exchangeInfo", {"symbol": "BTCUSDC"})
@@ -230,7 +231,7 @@ def test_discipline_loop_on_one_simulated_account(
     exiting = first[exit_symbol]
     assert exiting["outcome"] == "proposed_exit" and exiting["exit"]["request_id"] == 1
     if exit_symbol == "BTCUSDC":
-        assert exiting["plan_checks"][0]["plan_id"] == "usdc-plan"
+        assert exiting["plan_checks"][0]["plan_id"] == "00000000-0000-4000-8000-000000000003"
         assert exiting["ema_checks"][0]["symbol"] == "BTC/USDC"
         assert exiting["reason"] == "ema25_direction_blocked"
         assert exit_runtime.rows[1]["symbol"] == "BTC/USDC"
@@ -252,7 +253,7 @@ def test_discipline_loop_on_one_simulated_account(
 
     restarted = observation.hourly_observer_from_env(at("11:30"))
     second = tick(restarted, "12:00")
-    assert second["BTCUSDT"]["approved_plan"]["version_id"] == "version-2"
+    assert second["BTCUSDT"]["approved_plan"]["version_id"] == plan["version_id"]
     assert second["BTCUSDT"]["adoption"]["strategy_id"] == 44
     assert second["BTCUSDT"]["adoption"]["status"] == "starting"
     assert second["BTCUSDT"]["pending_entry_orders_checked"] is True

@@ -1,4 +1,4 @@
-"""Opening-only discipline for independently monitored external positions."""
+"""开仓来源核对与纪律规则。定时检查委托 checks 保存结论，执行前复核只读。"""
 
 import json
 import math
@@ -37,7 +37,7 @@ def audit(step, *, user_id, credential_id=None, **fields):
 
 
 def opening_order_origin(inventory, instrument, order_id, client_order_id=""):
-    """先排除系统订单，再按已确认的账户使用前提判定外部开仓。"""
+    """先核对系统订单与网格绑定，再按已确认的账户使用前提判定外部开仓。"""
     from app.trade_discipline.origin import read_system_orders
 
     uid, cid = inventory["user_id"], inventory["credential_id"]
@@ -54,6 +54,11 @@ def opening_order_origin(inventory, instrument, order_id, client_order_id=""):
               error_type=type(exc).__name__)
         return "unknown"
     if matches:
+        # 只有与本次开仓订单直接绑定的网格记录才可豁免，普通策略编号不够。
+        if any(row.get("owner_type") in {"grid", "grid_market"} or row["source"] == "qd_grid_resting_orders" for row in matches):
+            if ambiguous or any(row["source"] == "qd_quick_trades" for row in matches):
+                return "unknown"
+            return "grid"
         strategy = any(row.get("strategy_id") or row.get("owner_type") in {"pending_order", "grid"}
                        or row["source"] in {"pending_orders", "qd_grid_resting_orders"} for row in matches)
         origin = "strategy" if strategy else "system"
@@ -91,11 +96,10 @@ def opening_order_origin(inventory, instrument, order_id, client_order_id=""):
 
 
 def assess_manual_opening(inventory, position, events, report, observed_at, lookback_hours):
-    from app.trade_discipline.observation import check_ema, check_plans
 
     opening = events[0]
     origin = opening_order_origin(inventory, report["instrument"], opening["order_id"], opening.get("client_order_id", ""))
-    report = dict(report, opening_origin=origin, opening_client_order_id=opening.get("client_order_id", ""),
+    report = dict(report, size=position["size"], opening_origin=origin, opening_client_order_id=opening.get("client_order_id", ""),
                   entry_client_ids={str(event["order_id"]): event.get("client_order_id", "")
                                     for event in events if event["action"] in {"open", "add", "reverse"}})
     context = dict(user_id=inventory["user_id"], credential_id=inventory["credential_id"],
@@ -108,10 +112,14 @@ def assess_manual_opening(inventory, position, events, report, observed_at, look
     other_origins = {opening_order_origin(inventory, report["instrument"], oid, client_id)
                      for oid, client_id in additions.items()}
     audit("addition_ownership", **context, checked_orders=len(additions), origins=sorted(other_origins))
+    if inventory.get("record_checks"):
+        from app.trade_discipline.checks import assess_once
+
+        return assess_once(inventory, opening, report, context, other_origins, lookback_hours)
     # 混入策略敞口时退出动作无法只按手动仓位归属执行，该分支只走通知流程。
     if (origin == "strategy" and "manual" in other_origins) or (origin != "strategy" and "strategy" in other_origins):
         return dict(report, outcome="notify_only", reason="mixed_strategy_exposure")
-    if origin in {"strategy", "system"}:
+    if origin in {"strategy", "system", "grid"}:
         return dict(report, outcome="skipped", reason="system_opening")
     if origin != "manual" or other_origins - {"manual"}:
         return dict(report, outcome="needs_review", reason="opening_or_quantity_origin_unverified")
@@ -136,12 +144,7 @@ def assess_manual_opening(inventory, position, events, report, observed_at, look
         environment = inventory.get("environment")
         if environment not in {"live", "demo", "testnet"} or not context["opening_fill_id"]:
             return dict(report, outcome="needs_review", reason="opening_identity_unavailable")
-        identity = (context["user_id"], context["credential_id"], inventory["exchange_id"],
-                    environment, inventory["market_type"], context["instrument"].upper(),
-                    context["side"], str(context["opening_fill_id"]))
-        # 计划版本和观察时间不参与键计算，同一次开仓始终读回首次通过的事实。
-        key = "quantdinger:discipline:opening-pass:v1:" + json.dumps(identity, separators=(",", ":"))
-        pass_event_id = str(uuid5(NAMESPACE_URL, key))
+        pass_event_id = opening_event_id(inventory, context)
         repo = PlanRepository()
         with repo.transaction() as cur:
             passed = repo.discipline_opening_pass(cur, context["user_id"], pass_event_id)
@@ -149,24 +152,42 @@ def assess_manual_opening(inventory, position, events, report, observed_at, look
             return dict(report, outcome="opening_passed", manual_opening=True, prior_pass=dict(passed))
     if inventory.get("require_opening_pass"):
         return dict(report, outcome="needs_review", reason="opening_pass_unavailable")
+    return check_rules(inventory, opening, report, context, lookback_hours, pass_event_id)
+
+
+def opening_event_id(inventory, context):
+    """沿用原计划事件键，升级后同一笔开仓仍能找回首次通过的轮次。"""
+    environment = inventory["environment"]
+    identity = (context["user_id"], context["credential_id"], inventory["exchange_id"],
+                environment, inventory["market_type"], context["instrument"].upper(),
+                context["side"], str(context["opening_fill_id"]))
+    # 计划版本和观察时间不参与键计算，同一次开仓始终读回首次通过的事实。
+    key = "quantdinger:discipline:opening-pass:v1:" + json.dumps(identity, separators=(",", ":"))
+    return str(uuid5(NAMESPACE_URL, key))
+
+
+def check_rules(inventory, opening, report, context, lookback_hours, pass_event_id):
+    """仅对未完成判定的开仓执行。计划查询失败不能等同无计划。"""
+    from app.trade_discipline.observation import check_ema, check_plans
+
     inputs = dict(inventory, evidence={"instrument": report["instrument"], "product": report.get("product"),
                                       "events": [opening]})
     plans = check_plans(inputs, lookback_hours)
-    report.update(manual_opening=True, plan_checks=plans)
+    report.update(manual_opening=report.get("opening_origin") == "manual", plan_checks=plans)
     audit("plan_check", **context, checks=[{key: item.get(key) for key in
           ("status", "reason", "plan_id", "version_id", "submitted_at")} for item in plans])
     # 只有确认无计划才拟退出。查询失败或开仓时间缺证据时转人工复核。
     if len(plans) != 1 or plans[0]["status"] not in {"matched", "no_plan"}:
         return dict(report, outcome="needs_review", reason="plan_evidence_unavailable")
     if plans[0]["status"] == "no_plan":
-        return dict(report, outcome="proposed_exit", reason="no_plan", proposed_quantity=position["size"])
+        return dict(report, outcome="proposed_exit", reason="no_plan", proposed_quantity=report["size"])
     # 确认有计划后才取开仓时可以看到的 EMA25。行情缺失和方向违规是两个分支。
     ema = check_ema(inputs)[0]
     report["ema_checks"] = [ema]
     audit("ema25_check", **context, result={key: ema.get(key) for key in
           ("status", "reason", "timeframe", "bar_closed_at", "close", "ema25", "allowed_direction")})
     if ema["status"] == "blocked":
-        return dict(report, outcome="proposed_exit", reason="ema25_direction_blocked", proposed_quantity=position["size"])
+        return dict(report, outcome="proposed_exit", reason="ema25_direction_blocked", proposed_quantity=report["size"])
     if ema["status"] != "allowed":
         return dict(report, outcome="needs_review", reason="ema_evidence_unavailable")
     return dict(report, outcome="opening_passed", _opening_pass_event_id=pass_event_id)

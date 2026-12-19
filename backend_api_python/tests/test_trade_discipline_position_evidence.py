@@ -265,3 +265,15 @@ def test_incomplete_inventory_stops_before_reading_history(inputs):
     assert report["issues"] == ["inventory_incomplete"]
     inputs.cursor.execute.assert_not_called()
     inputs.factory.assert_not_called()
+
+
+def test_refresh_detects_same_size_reopen_between_polls(inputs):
+    # 本地只有首笔且数量仍匹配。交易所已平仓重开，不能复用旧开仓的通过记录。
+    inputs.fills = [fill(1, 1)]
+    inputs.orders = [order(1), order(2), order(3)]
+    inputs.exchange.get_user_trades.return_value = [remote(1, 1), remote(2, -1), remote(3, 1)]
+    result = evidence.read_position_evidence(inventory(("long", 1)), "BTCUSDT", refresh_fills=True)
+    assert result["status"] == "reconciled"
+    assert result["events"][-1]["fill_id"] == "3"
+    assert result["opened_at"]["long"] == result["events"][-1]["filled_at"]
+    assert result["events"][-1]["submitted_at"]

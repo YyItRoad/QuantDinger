@@ -490,6 +490,12 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 name="catalog-names-20261203",
                 path=init_sql.parent / "20261203_catalog_names.sql",
             )
+            _apply_migration_component(
+                conn,
+                logger,
+                name="discipline-checks-20261220",
+                path=init_sql.parent / "20261220_discipline_checks.sql",
+            )
         logger.info("Database bootstrap components are current")
         _migration_progress("all components complete")
     except Exception as exc:

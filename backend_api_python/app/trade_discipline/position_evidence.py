@@ -222,7 +222,7 @@ def _linear_perpetual_product(inventory, instrument, exchange_client):
             "instrument_id": instrument, "symbol": symbol, "settlement_ccy": settlement}
 
 
-def read_position_evidence(inventory, symbol, *, verify_current=False):
+def read_position_evidence(inventory, symbol, *, verify_current=False, refresh_fills=False):
     """Reconcile observed fills to the current, completely readable position snapshot."""
     instrument = to_binance_futures_symbol(symbol)
     result = {"instrument": instrument, "status": "unverified", "coverage": "bounded_fill_replay", "issues": [],
@@ -288,7 +288,8 @@ def read_position_evidence(inventory, symbol, *, verify_current=False):
         ]
         if any(fill.time_ms > snapshot_ms for fill in fills):
             raise ValueError("fills_newer_than_snapshot")
-        if verify_current:
+        # 同量平仓重开无法靠数量发现。定时判定核对最新成交，仍需补齐原单时间。
+        if verify_current or refresh_fills:
             raise ValueError("exchange_refresh_required")
         events, opened = _replay(fills, expected)
     except (ValueError, InvalidOperation):
@@ -308,7 +309,7 @@ def read_position_evidence(inventory, symbol, *, verify_current=False):
             if not remote:
                 raise ValueError("no_exchange_fills")
             # 实时复核时，如果新旧成交没有交集，无法证明两段记录能接在一起。
-            if verify_current and fills and not ({row.fill_id for row in fills} & {row.fill_id for row in remote}):
+            if (verify_current or refresh_fills) and fills and not ({row.fill_id for row in fills} & {row.fill_id for row in remote}):
                 raise ValueError("exchange_history_disjoint")
             combined = [*fills, *remote]
             if any(fill.time_ms > snapshot_ms for fill in combined):

@@ -51,7 +51,7 @@ def test_system_records_exclude_orders_even_without_exchange_ack(source_db, sour
     monkeypatch.setattr(ExecutionEventRepository, "register_binding", lambda *a, **k: pytest.fail("来源查询必须只读"))
     wire_id = f"x-{BinanceFuturesClient._BROKER_ID}{client_id}"[:36] if formatted else client_id
     result = manual.opening_order_origin(inventory(), "BTCUSDT", "123", wire_id)
-    assert result == ("system" if source == "qd_quick_trades" else "strategy")
+    assert result == {"qd_quick_trades": "system", "grid": "grid"}.get(source, "strategy")
 
 
 def test_binding_identifier_retains_earlier_submission_phase(source_db):
@@ -123,3 +123,11 @@ def test_real_ios_identity_reaches_no_plan_without_origin_override(source_db, mo
     assert (position["opening_origin"], position["outcome"], position["reason"]) == ("manual", "proposed_exit", "no_plan")
     assert position["plan_checks"][0]["submitted_at"] == datetime.fromtimestamp((filled - 1000)/1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     market.assert_not_called()
+
+
+def test_market_grid_binding_is_exempt(source_db):
+    with source_db.cursor() as cur:
+        cur.execute("""INSERT INTO qd_live_order_bindings
+            (user_id,credential_id,exchange_id,market_type,symbol,owner_type,owner_id,strategy_id,exchange_order_id)
+            VALUES (1,901,'binance','swap','BTC/USDT','grid_market',10,42,'123')""")
+    assert manual.opening_order_origin(inventory(), "BTCUSDT", "123") == "grid"

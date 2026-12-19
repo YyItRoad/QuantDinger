@@ -1,4 +1,4 @@
-"""Combine the approved read-only discipline checks into an hourly report."""
+"""Scheduler 按账户生成合约判定并衔接原执行流程，独立观察调用默认只读。"""
 
 from __future__ import annotations
 
@@ -76,7 +76,8 @@ def _observe_position(inventory, position, evidence, observed_at, lookback_hours
         "evidence_status": evidence["status"],
         "opened_at": opened_at,
     }
-    if manual_only and position["management_status"] != "unregistered":
+    if manual_only and position["management_status"] != "unregistered" and not (
+            inventory.get("record_checks") and position["management_status"] == "registered"):
         return dict(report, outcome="already_managed" if position["management_status"] == "registered"
                     else "needs_review", reason="management_registration")
     # 缺少当前仓位的开仓证据时无法判断该查哪个时刻的计划，留给人工复核。
@@ -125,7 +126,7 @@ def _observe_position(inventory, position, evidence, observed_at, lookback_hours
 
 
 def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None, symbols=(), manual_only=False, sync=False):
-    """Observe current positions and report proposed outcomes without executing them."""
+    """仅定时同步轮次写入快照和开仓判定，执行动作由调用方另行授权。"""
     # 仅 Scheduler 每轮刷新该账户的合约仓位。独立观察仍可只读运行。
     inventory = read_account_position_inventory(
         user_id=user_id, credential_id=credential_id, market_type="swap", sync=sync,
@@ -146,6 +147,8 @@ def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None,
     if inventory["status"] != "ok":
         return dict(report, outcome="needs_review", reason="inventory_unavailable")
 
+    # 仅 Scheduler 的同步轮次写判定。只读观察和 Worker 复核不产生新结论。
+    inventory = dict(inventory, record_checks=manual_only and sync)
     by_symbol = {}
     for position in inventory["positions"]:
         symbol = to_binance_futures_symbol(position.get("inst_id") or position["symbol"])
@@ -157,6 +160,9 @@ def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None,
             allocated = sum(Decimal(str(row["size"])) for row in position.get("registrations", [])
                             if row.get("execution_mode") == "live")
             surplus = allocated > 0 and Decimal(str(position["size"])) > allocated
+            if sync and not surplus:
+                by_symbol.setdefault(symbol, []).append(position)
+                continue
             report["positions"].append(dict(position, instrument=symbol,
                 outcome="notify_only" if surplus else "already_managed",
                 reason="unallocated_surplus" if surplus else "management_registration"))
@@ -165,7 +171,8 @@ def observe_account(*, user_id, credential_id, observed_at, lookback_hours=None,
 
     for symbol, positions in by_symbol.items():
         try:
-            evidence = read_position_evidence(inventory, symbol)
+            evidence = (read_position_evidence(inventory, symbol, refresh_fills=True)
+                        if inventory["record_checks"] else read_position_evidence(inventory, symbol))
             if manual_only:
                 audit("fill_replay", user_id=user_id, credential_id=credential_id, round_at=observed_at,
                       instrument=symbol, product=evidence.get("product"), status=evidence["status"], issues=evidence["issues"],
@@ -249,7 +256,7 @@ class HourlyDisciplineObserver:
             from app.trade_discipline.manual import apply_poll_window, audit
             from app.trade_discipline.notifications import notify_management_start_failures
 
-            # 已管理仓位仍跳过纪律重判。沿用原管理列表返回值，通知查询内部再限定
+            # 已管理仓位也检查首次开仓，已通过后继续原启动失败恢复。沿用原管理列表返回值，通知查询内部再限定
             # 本模块的接管标记，避免为通知改动持仓页和 Agent API 的返回字段。
             failed_candidates = {row["strategy_id"] for position in report["positions"]
                                  for row in position.get("registrations", [])}
