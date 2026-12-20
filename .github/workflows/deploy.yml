@@ -132,7 +132,9 @@ jobs:
                 rows=repo.observing_at(cur,1,now,"long")
                 assert all("effective_updated_at" in row for row in rows)
             print("history_query_ok=true")
+            from contextlib import nullcontext
             fixture=Mock()
+            fixture.transaction.side_effect=nullcontext
             service=PlanService(repository=fixture)
             for seconds,expected in [(3600,"matched"),(3601,"no_plan")]:
                 old=(now-timedelta(hours=5)).isoformat()
