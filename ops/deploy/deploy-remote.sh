@@ -137,7 +137,7 @@ expected = dict.fromkeys(disabled, "false")
 expected.update(TRADE_DISCIPLINE_USER_ID=sys.argv[1], TRADE_DISCIPLINE_OBSERVATION_ENABLED="true",
                 TRADE_DISCIPLINE_AUTO_EXIT_ENABLED=sys.argv[2],
                 TRADE_DISCIPLINE_EXIT_FROM=sys.argv[3] if sys.argv[2] == "true" else "",
-                TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL="true", TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS="24")
+                TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL="true", TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS="1")
 mismatched = [name for name, value in expected.items() if os.getenv(name) != value]
 if mismatched:
     raise SystemExit("Unexpected trade-discipline preview configuration: " + ", ".join(mismatched))
@@ -228,7 +228,7 @@ if [[ -n "$DISCIPLINE_OBSERVATION_USER_ID" ]]; then
   env_set "$ENV_FILE" "TRADE_DISCIPLINE_ENTRY_GUARD_ENABLED" "false"
   env_set "$ENV_FILE" "TRADE_DISCIPLINE_OBSERVATION_ENABLED" "true"
   env_set "$ENV_FILE" "TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL" "true"
-  env_set "$ENV_FILE" "TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS" "24"
+  env_set "$ENV_FILE" "TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS" "1"
   # 直接向三个应用进程传递预览配置，兼容旧版 Compose 单独挂载 backend.env 的部署。
   # 重写脚本拥有的专用覆盖文件，保证旧版预览也获得最新业务配置，不修改 backend.env。
   overlay_existed=false
@@ -244,7 +244,7 @@ x-discipline-environment: &discipline-environment
   TRADE_DISCIPLINE_ENTRY_GUARD_ENABLED: ${TRADE_DISCIPLINE_ENTRY_GUARD_ENABLED:-false}
   TRADE_DISCIPLINE_OBSERVATION_ENABLED: ${TRADE_DISCIPLINE_OBSERVATION_ENABLED:-false}
   TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL: ${TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL:-false}
-  TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS: ${TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS:-24}
+  TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS: ${TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS:-1}
 services:
   backend:
     environment: *discipline-environment

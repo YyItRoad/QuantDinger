@@ -137,10 +137,13 @@ class PlanRepository:
 
     def observing_at(self, cur, uid, cutoff, direction):
         # 按下单时刻重建计划状态，计划现有的版本或生命周期可能已变化。
-        """Read the version and lifecycle visible at the order timestamp."""
+        """供 Scheduler 和快捷开仓按实际下单时间查询，避免事后变更追认旧订单。"""
+        # updated_at 还会被复盘、关联和交易尝试刷新。只取三个业务时间，
+        # 信号一律看入库时间，允许回填的 occurred_at 不能作为当时已有的证据。
         cur.execute("""
             SELECT p.id AS plan_id, v.id AS version_id, v.version_no, v.snapshot,
-                   v.created_at AS version_created_at, state.recorded_at AS observing_since
+                   v.created_at AS version_created_at, state.recorded_at AS observing_since,
+                   GREATEST(state.recorded_at, v.created_at, signal.recorded_at) AS effective_updated_at
             FROM qd_trade_plans p
             JOIN LATERAL (
                 SELECT id, version_no, snapshot, created_at
@@ -155,9 +158,15 @@ class PlanRepository:
                   AND recorded_at<=%s
                 ORDER BY recorded_at DESC, id DESC LIMIT 1
             ) state ON state.lifecycle='observing'
+            LEFT JOIN LATERAL (
+                SELECT recorded_at FROM qd_trade_plan_events
+                WHERE user_id=p.user_id AND plan_id=p.id AND plan_version_id=v.id
+                  AND event_type='signal_assessment' AND recorded_at<=%s
+                ORDER BY recorded_at DESC, id DESC LIMIT 1
+            ) signal ON TRUE
             WHERE p.user_id=%s AND p.created_at<=%s AND v.snapshot->>'direction'=%s
-            ORDER BY state.recorded_at DESC, v.created_at DESC, p.id
-        """, (cutoff, cutoff, uid, cutoff, direction))
+            ORDER BY effective_updated_at DESC, state.recorded_at DESC, v.created_at DESC, p.id
+        """, (cutoff, cutoff, cutoff, uid, cutoff, direction))
         return [public(row) for row in cur.fetchall()]
 
     def new_plan(self, cur, uid, plan_id, parent_id):

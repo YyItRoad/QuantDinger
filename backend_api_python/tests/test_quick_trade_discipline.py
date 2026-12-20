@@ -81,13 +81,14 @@ def test_valid_directional_plan_continues_to_normal_quick_order(runtime, order_t
     (runtime.market_order if order_type == "market" else runtime.limit_order).assert_called_once()
     runtime.configure.assert_called_once()
     assert runtime.lookup.execute.call_args.args[1] == (
-        runtime.now, runtime.now, 7, runtime.now, "long" if side == "buy" else "short",
+        runtime.now, runtime.now, runtime.now, 7, runtime.now, "long" if side == "buy" else "short",
     )
     assert runtime.quotes.call_args.args[:3] == ("Crypto", "BTC/USDT", "4H")
 
 
 @pytest.mark.parametrize(("failure", "expected"), [
     ("missing", "no_effective_plan"), ("expired", "no_effective_plan"),
+    ("stale", "no_effective_plan"),
     ("other_product", "no_effective_plan"), ("plan_error", "plan_check_unavailable"),
     ("opposite", "ema25_direction_blocked"),
     ("no_bars", "ema25_check_unavailable"),
@@ -95,6 +96,12 @@ def test_valid_directional_plan_continues_to_normal_quick_order(runtime, order_t
 def test_guard_blocks_entries_before_exchange_side_effects(runtime, failure, expected):
     if failure == "missing":
         runtime.lookup.fetchall.return_value = []
+    elif failure == "stale":
+        row = candidate(order_time=runtime.now, expires=runtime.now + timedelta(hours=2))
+        row["effective_updated_at"] = row["version_created_at"] = (
+            runtime.now - timedelta(hours=1, seconds=1)
+        ).isoformat()
+        runtime.lookup.fetchall.return_value = [row]
     elif failure == "expired":
         runtime.lookup.fetchall.return_value = [candidate(expires=runtime.now, order_time=runtime.now)]
     elif failure == "other_product":

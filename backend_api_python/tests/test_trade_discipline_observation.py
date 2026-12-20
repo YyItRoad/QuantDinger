@@ -58,6 +58,7 @@ def stub_existing_reads(monkeypatch, inventory_sources):
     cursor.fetchall.return_value = [{
         "plan_id": "btc-plan", "version_id": "v1", "version_no": 1,
         "version_created_at": at(9).isoformat(), "observing_since": at(9, 5).isoformat(),
+        "effective_updated_at": at(9, 5).isoformat(),
         "snapshot": {
             "instrument": {
                 "market": "Crypto", "exchange_id": "binance", "market_type": "swap",

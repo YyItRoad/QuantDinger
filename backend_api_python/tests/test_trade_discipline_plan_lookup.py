@@ -24,7 +24,8 @@ def candidate(*, expires=_ORDER_TIME + timedelta(hours=1), order_time=_ORDER_TIM
     return {
         "plan_id": "historical-plan", "version_id": "version-2", "version_no": 2,
         "snapshot": {"instrument": dict(_INSTRUMENT, **instrument_changes), "expires_at": expires.isoformat() if expires else None},
-        "version_created_at": (order_time - timedelta(hours=3)).isoformat(),
+        "version_created_at": (order_time - timedelta(minutes=30)).isoformat(),
+        "effective_updated_at": (order_time - timedelta(minutes=30)).isoformat(),
         "observing_since": (order_time - timedelta(hours=6)).isoformat(),
     }
 
@@ -55,7 +56,7 @@ def test_historical_plan_query_uses_order_time_for_version_state_and_expiry(look
     assert result["status"] == "matched"
     assert (result["plan_id"], result["version_id"], result["version_no"]) == ("historical-plan", "version-2", 2)
     sql, binds = lookup.execute.call_args.args
-    assert binds == (_ORDER_TIME, _ORDER_TIME, 7, _ORDER_TIME, "long")
+    assert binds == (_ORDER_TIME, _ORDER_TIME, _ORDER_TIME, 7, _ORDER_TIME, "long")
     sql = " ".join(sql.split())
     assert sql.startswith("SELECT")
     assert "plan_id=p.id AND created_at<=%s ORDER BY created_at DESC, version_no DESC LIMIT 1" in sql
@@ -93,7 +94,7 @@ def test_retrospective_or_empty_result_is_no_plan(lookup):
     assert match()["status"] == "no_plan"
 
 
-def test_default_lookback_is_one_day_and_missing_identity_is_unavailable(lookup):
+def test_default_lookback_is_one_hour_and_missing_identity_is_unavailable(lookup):
     lookup.fetchall.side_effect = [[candidate(expires=None)], [candidate(instrument_id="")],
                                     [candidate(expires=None), candidate()]]
     assert match()["status"] == "matched"
@@ -101,45 +102,20 @@ def test_default_lookback_is_one_day_and_missing_identity_is_unavailable(lookup)
     assert match()["status"] == "matched"
 
 
-def test_lookback_counts_only_from_observing_entry(lookup):
-    row = candidate(expires=None)
-    lookup.fetchall.return_value = [row]
-    assert match(lookback_hours=3)["status"] == "no_plan"
-    assert match(lookback_hours=6)["status"] == "matched"
-    assert match(lookback_hours=2)["status"] == "no_plan"
-    row["observing_since"] = (_ORDER_TIME - timedelta(hours=1)).isoformat()
-    assert match(lookback_hours=1)["status"] == "matched"
-
-
-@pytest.mark.parametrize("expires", [None, _ORDER_TIME + timedelta(days=2)])
-def test_editing_or_long_expiry_does_not_refresh_observing_window(lookup, expires):
-    row = candidate(expires=expires)
-    row["observing_since"] = (_ORDER_TIME - timedelta(days=1, seconds=1)).isoformat()
-    row["version_created_at"] = (_ORDER_TIME - timedelta(minutes=1)).isoformat()
-    lookup.fetchall.return_value = [row]
-    assert match()["status"] == "no_plan"
-
-
-def test_old_plan_newly_observing_is_effective_and_query_uses_observing_priority(lookup):
+@pytest.mark.parametrize("age_seconds,expected", [(3599, "matched"), (3600, "matched"), (3601, "no_plan"),
+                                                   (-1, "unavailable")])
+def test_effective_update_boundary(lookup, age_seconds, expected):
     row = candidate()
-    row["version_created_at"] = (_ORDER_TIME - timedelta(days=2)).isoformat()
-    row["observing_since"] = (_ORDER_TIME - timedelta(hours=1)).isoformat()
+    row["effective_updated_at"] = (_ORDER_TIME - timedelta(seconds=age_seconds)).isoformat()
     lookup.fetchall.return_value = [row]
-    assert match()["status"] == "matched"
-    assert "ORDER BY state.recorded_at DESC, v.created_at DESC, p.id" in lookup.execute.call_args.args[0]
+    assert match()["status"] == expected
+    if age_seconds == 3601:
+        assert match(lookback_hours=2)["status"] == "matched"
 
 
-@pytest.mark.parametrize("age_hours, matched", [(24, True), (24.001, False)])
-def test_one_day_observing_boundary(lookup, age_hours, matched):
-    row = candidate()
-    row["observing_since"] = (_ORDER_TIME - timedelta(hours=age_hours)).isoformat()
-    lookup.fetchall.return_value = [row]
-    assert (match()["status"] == "matched") is matched
-
-
-def test_real_sql_chooses_latest_observing_instead_of_latest_version(full_app):
+def test_real_sql_orders_by_last_eligible_update_at_submission(full_app):
     _, db, _, _ = full_app
-    expected = None
+    ids = []
     with db.cursor() as cur:
         for created_age, observing_age in ((4, 3), (48, 1)):
             plan_id, version_id, event_id = (str(uuid4()) for _ in range(3))
@@ -157,11 +133,43 @@ def test_real_sql_chooses_latest_observing_instead_of_latest_version(full_app):
                 (id,user_id,plan_id,plan_version_id,event_type,payload,recorded_at,source,actor_id)
                 VALUES (%s,1,%s,%s,'state_changed','{"to":"observing"}',%s,'system','fixture')""",
                         (event_id, plan_id, version_id, observing))
-            if observing_age == 1:
-                expected = plan_id
-    result = PlanService().match_at_order_time(1, instrument=_INSTRUMENT, direction="long",
-                                              submitted_at=_ORDER_TIME.isoformat())
-    assert result["status"] == "matched" and result["plan_id"] == expected
+            ids.append((plan_id, version_id))
+    def current():
+        return PlanService().match_at_order_time(1, instrument=_INSTRUMENT, direction="long",
+                                                 submitted_at=_ORDER_TIME.isoformat())
+
+    def event(index, kind, minutes, payload=None):
+        with db.cursor() as cur:
+            cur.execute("""INSERT INTO qd_trade_plan_events
+                (id,user_id,plan_id,plan_version_id,event_type,payload,recorded_at,occurred_at,source,actor_id)
+                VALUES (%s,1,%s,%s,%s,%s,%s,%s,'web','fixture')""",
+                        (str(uuid4()), *ids[index], kind, Json(payload or {}),
+                         _ORDER_TIME - timedelta(minutes=minutes), _ORDER_TIME - timedelta(minutes=45)))
+
+    # 第二份刚好满一小时。第一份的关联、复盘、通过记录和事后补写信号都不刷新。
+    for kind in ("record_link", "record_review", "record_attempt", "discipline_opening_passed"):
+        event(0, kind, 5)
+    event(0, "signal_assessment", -1, {"status": "confirmed"})
+    assert current()["plan_id"] == ids[1][0]
+    event(0, "signal_assessment", 20, {"status": "unconfirmed"})
+    assert current()["plan_id"] == ids[0][0]
+    # 修改另一份计划内容后，它优先。旧版本后来的信号不应刷新当前版本。
+    new_version = str(uuid4())
+    with db.cursor() as cur:
+        cur.execute("""INSERT INTO qd_trade_plan_versions
+            (id,user_id,plan_id,version_no,snapshot,content_hash,change_reason,source,actor_id,created_at)
+            VALUES (%s,1,%s,2,%s,'revision','fixture','mcp','fixture',%s)""",
+                    (new_version, ids[1][0], Json(snapshot), _ORDER_TIME - timedelta(minutes=10)))
+    event(1, "signal_assessment", 2, {"status": "confirmed"})
+    result = current()
+    assert result["version_id"] == new_version
+    assert datetime.fromisoformat(result["effective_updated_at"]) == _ORDER_TIME - timedelta(minutes=10)
+    event(0, "signal_assessment", 3, {"status": "withdrawn"})
+    assert current()["plan_id"] == ids[0][0]
+    event(0, "state_changed", 1, {"to": "cancelled"})
+    assert current()["version_id"] == new_version
+    event(1, "state_changed", 1, {"to": "draft"})
+    assert current()["status"] == "no_plan"
 
 
 def test_query_failure_is_distinct_from_no_plan(lookup):
@@ -212,6 +220,6 @@ def test_cli_uses_real_submission_time_once_per_entry_order(lookup, monkeypatch,
     assert result[0]["version_id"] == "version-2"
     assert result[2]["reason"] == "order_submission_time_unavailable"
     assert [call.args[1] for call in lookup.execute.call_args_list] == [
-        (_ORDER_TIME, _ORDER_TIME, 7, _ORDER_TIME, "long"),
-        (second_time, second_time, 7, second_time, "short"),
+        (_ORDER_TIME, _ORDER_TIME, _ORDER_TIME, 7, _ORDER_TIME, "long"),
+        (second_time, second_time, second_time, 7, second_time, "short"),
     ]

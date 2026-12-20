@@ -51,7 +51,7 @@ class PlanService:
         if type(user_id) is not int or user_id <= 0 or direction not in {'long', 'short'}:
             raise PlanError('invalid_discipline_scope')
         if lookback_hours is None:
-            lookback_hours = 24
+            lookback_hours = 1
         if type(lookback_hours) is not int or lookback_hours <= 0:
             raise PlanError('invalid_plan_lookback')
         # 计划必须对应同一原生产品，合约标识、交易所、结算币都参与比较。
@@ -81,9 +81,9 @@ class PlanService:
             try:
                 if expires and timestamp(expires) <= cutoff:
                     continue
-                # 用户确认近期以进入观察中的时间计算，编辑版本不会刷新窗口。
+                # 按下单时已保存的最新有效更新计算，边界恰好一小时仍可匹配。
                 # 有明确到期时间的计划也必须处于近期窗口内。
-                recent_since = timestamp(row.get('observing_since'))
+                recent_since = timestamp(row.get('effective_updated_at'))
                 if recent_since > cutoff:
                     unresolved = unresolved or 'plan_timestamp_unavailable'
                     continue
@@ -97,6 +97,7 @@ class PlanService:
                 continue
             return {'status': 'matched', 'plan_id': row['plan_id'], 'version_id': row['version_id'],
                     'version_no': row['version_no'], 'observing_since': row['observing_since'],
+                    'effective_updated_at': row['effective_updated_at'],
                     'version_created_at': row['version_created_at'], 'expires_at': expires}
         # 无法判定的候选计划必须与确认无计划区分开，避免误触发退出。
         if unresolved:

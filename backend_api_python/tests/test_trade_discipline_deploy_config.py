@@ -21,7 +21,7 @@ def setup_environment(monkeypatch, mode):
         "TRADE_DISCIPLINE_EXTERNAL_OPENINGS_AS_MANUAL": "true",
         "TRADE_DISCIPLINE_AUTO_ADOPT_ENABLED": "false",
         "TRADE_DISCIPLINE_ENTRY_GUARD_ENABLED": "false",
-        "TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS": "24",
+        "TRADE_DISCIPLINE_PLAN_LOOKBACK_HOURS": "1",
         "TRADE_DISCIPLINE_AUTO_EXIT_ENABLED": mode,
         "TRADE_DISCIPLINE_EXIT_FROM": CUTOFF if mode == "true" else "",
         "LIVE_TRADING_ENABLED": "true",
